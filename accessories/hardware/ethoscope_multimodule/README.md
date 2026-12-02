@@ -78,6 +78,78 @@ This is what the ethoscope does itself when the firmware is updated from the nod
 (Module Info → Update Firmware): it reads `PCBVERSION` and `MODULE` from the
 running board, so the update keeps the board's configuration.
 
+## Flashing and testing a board on the bench
+
+`flash_multimodule.py` takes a board plugged into the workstation by USB from
+whatever it runs to a tested board. It:
+
+1. finds the board with `arduino-cli board list`, which also identifies a Micro or a
+   Nano Every;
+2. asks the board what it runs (`T`) and offers its PCB version and module as the
+   defaults, or asks with no default if the board is blank;
+3. compiles the sketch in this checkout with both values on the command line, so a
+   local `versions.h` plays no part, and uploads it;
+4. waits for the board to come back, even on another port, and checks that it reports
+   the new firmware version, PCB version and module;
+5. runs `test_multimodule.py` on it. **The test switches on every channel**: motors
+   spin, valves open, LEDs light.
+
+```sh
+./flash_multimodule.py                            # asks for PCB and module, confirms, flashes, tests
+./flash_multimodule.py --pcb 14 --module SD       # no questions about the configuration
+./flash_multimodule.py --yes                      # update it, keeping its configuration, no questions
+./flash_multimodule.py --compile-only --pcb 12 --module LED   # build only, no board needed
+```
+
+A board that already runs this firmware version and configuration gets a warning, and so
+does one running a newer version than this checkout, since flashing would downgrade it.
+Neither is flashed unless you answer yes to "Reflash anyway?", or give `--force` (needed
+with `--yes` or without a terminal). The board test still runs. A board on the same
+version with a different PCB or module is a real change and is flashed without a warning.
+Reflashing the same version is the way to load sketch changes made without a `VERSION`
+bump.
+
+`--hw` is an alias of `--pcb`. The module can be given by number or by name (`SD`,
+`AGOSD`, `AGO`, `mAGOLED`, `LED`). `--port` and `--fqbn` override the detection, which
+matters for clones arduino-cli cannot identify. `--no-test` stops after the check.
+Without a terminal the tool never asks: it needs `--yes`, plus `--pcb` and `--module`
+for a board that does not report them. It exits 0 only if the flash, the check and the
+board test all succeed.
+
+A board still on the 2023 firmware (FW-1.00) answers `T` in an older format. The tool
+reads it, and takes the module from the name the board reports.
+
+### Uploads to a Nano Every
+
+On Linux, a Nano Every's USB chip, which is also its programmer, often ignores the
+programmer sign-on on the first uploads after the board is plugged in:
+
+```
+avrdude: jtagmkII_getsync(): sign-on command: status -1
+```
+
+A later attempt works, and the board then keeps working until it is unplugged. This
+matches an open report against the Nano Every on Linux
+([ArduinoCore-megaavr#124](https://github.com/arduino/ArduinoCore-megaavr/issues/124));
+its cause is not established. avrdude alone keeps trying for 165 s, so the tool stops
+an attempt after three of these lines and starts again, up to three attempts. Nothing
+is erased or written before the sign-on, so a stopped attempt leaves the board as it
+was. **Leave the board plugged in while this happens.**
+
+Expect `jtagmkII_initialize(): Cannot locate "flash" and "boot" memories` on every
+Nano Every upload: it is harmless.
+
+Ctrl-C, a timeout or a stopped attempt also stops avrdude, which arduino-cli starts
+out of reach of Ctrl-C. An avrdude left running after its board is unplugged spins on
+the vanished port, using a full core, until killed (`pkill avrdude`).
+
+It needs `arduino-cli` with the board's core (`arduino:avr` for the Micro,
+`arduino:megaavr` for the Nano Every), `pyserial`, and `pkill`. The helpers are in
+`multimodule_board.py` (parsing, the serial port), `arduino_cli.py` (running
+arduino-cli) and `board_choice.py` (finding the board, shared with the board test).
+The tests are `test_flash_multimodule.py`, `test_multimodule_board.py`,
+`test_arduino_cli.py` and `test_board_choice.py` in `src/ethoscope/ethoscope/tests/unit/`.
+
 ## Serial Interface
 
 - **Baud rate**: 115200 (fixed).
@@ -130,8 +202,16 @@ returning exit code 0 on success and 1 on failure.
 
 ```sh
 pip install pyserial
-python test_multimodule.py [port]     # default port: /dev/ttyACM0
+python test_multimodule.py                  # finds the board on USB
+python test_multimodule.py /dev/ttyACM1     # or names its port
 ```
+
+Without a port it takes the Arduino on USB, recognised by its USB vendor. Other USB
+serial devices, such as a DAM monitor interface, are left alone while an Arduino is
+attached; a clone with its own USB chip is found when it is the only USB serial device.
+With several boards it asks which one, and without a terminal it stops and lists them.
+
+`flash_multimodule.py` (above) runs it after flashing.
 
 ## Safety
 

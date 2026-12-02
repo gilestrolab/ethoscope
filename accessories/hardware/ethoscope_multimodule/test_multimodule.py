@@ -11,7 +11,8 @@ Usage:
     python test_multimodule.py [port] --identify --auto            # timed sweep, no prompts
     python test_multimodule.py [port] --identify --duration 2000   # ms per motor
 
-    port: Serial port (default: /dev/ttyACM0)
+    port: Serial port. Without it the board is found on USB: an Arduino if there is
+          one, asked which when there are several (or named, without a terminal).
 """
 
 import json
@@ -19,6 +20,30 @@ import sys
 import time
 
 import serial
+from board_choice import choose_board, usb_serial_ports
+from multimodule_board import Abort
+
+
+def find_port():
+    """
+    Find the board's port when none is given.
+
+    Returns:
+        str: The port.
+
+    Raises:
+        Abort: If no board is attached, or several are and nobody can be asked which.
+    """
+    board = choose_board(
+        usb_serial_ports(),
+        None,
+        sys.stdin.isatty(),
+        how_to_name_it="give the port, e.g. test_multimodule.py /dev/ttyACM0",
+    )
+    if board is None:
+        raise Abort("no board found on USB; give the port if it is not a USB one")
+    print(f"Found {board['name']} on {board['port']}")
+    return board["port"]
 
 
 def send_cmd(ser, cmd, wait=0.5):
@@ -133,7 +158,11 @@ def main():
             positional.append(arg)
         i += 1
 
-    port = positional[0] if positional else "/dev/ttyACM0"
+    try:
+        port = positional[0] if positional else find_port()
+    except Abort as e:
+        print(f"FAIL: {e}")
+        sys.exit(1)
     errors = 0
 
     print(f"Connecting to {port}...")
@@ -185,7 +214,7 @@ def main():
         errors += 1
 
     # --- Single channel pulse ---
-    print(f"\n--- Pulse Test (P) ---")
+    print("\n--- Pulse Test (P) ---")
     for ch in [0, total_ch - 1]:
         lines = send_cmd(ser, f"P {ch} 200", wait=0.5)
         response = " ".join(lines)
@@ -274,7 +303,7 @@ def main():
     ser.close()
     print("\n" + "=" * 30)
     if errors == 0:
-        print(f"ALL TESTS PASSED")
+        print("ALL TESTS PASSED")
     else:
         print(f"FAILED: {errors} error(s)")
     sys.exit(1 if errors else 0)
