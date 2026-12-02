@@ -1703,3 +1703,75 @@ it out of step until the service restarted.
 - [x] One lock around every route that touches git; bare-repo fetches killed after 300 s.
 - [ ] On each node already showing the error: `sudo systemctl restart ethoscope_update_node`,
       then update the node, which installs the fix.
+
+# Multimodule: flash and test a board from a workstation (2026-11-24)
+
+One command to put the checkout's firmware on a board attached by USB and run the board
+self-test: `accessories/hardware/ethoscope_multimodule/flash_multimodule.py`.
+
+- [x] Detect the board with `arduino-cli board list` (port + FQBN); `--port` / `--fqbn` override.
+- [x] Read the running config with `T` (best effort) and offer it as the default PCB / module;
+      `--pcb` / `--module` on the command line skip the prompts.
+- [x] Compile with both defines in `compiler.cpp.extra_flags` into a temp build dir; upload.
+- [x] Find the board again after the upload, check FW / PCB / module with `T`.
+- [x] Run `test_multimodule.py` on it; exit with its code.
+- [x] Unit tests + a real compile test (skipped without arduino-cli); README section.
+- [x] Flash a real board end to end: Nano Every on /dev/ttyACM0 (FW 1.50 -> 1.60, PCB 10, SD).
+      The tool's first upload failed at avrdude sign-on (`jtagmkII_getsync`, status -1) and
+      wrote nothing; the identical command by hand worked, and so did four more uploads, with or
+      without a `T` read just before. Cause unknown. The tool now retries the upload once.
+      (Superseded 2026-11-25, below: a known bug, ArduinoCore-megaavr#124.)
+      Then `flash_multimodule.py --yes`: upload, check, ALL TESTS PASSED, exit 0.
+- [ ] Not tried on hardware: an Arduino Micro, whose port can move after an upload (the
+      re-find is unit-tested only).
+
+Helpers in `multimodule_board.py`, the CLI in `flash_multimodule.py`, tests in
+`src/ethoscope/ethoscope/tests/unit/test_flash_multimodule.py` (58). Verified without uploading: all five modules build for the Micro (PCB 14), and
+PCB 10 / SD builds for the Nano Every. The prompts were driven through a pty (an invalid
+answer is asked again, Enter keeps the board's value, a module by name, "n" flashes
+nothing). Without a terminal it refuses unless `--yes` is given.
+The VERSION regex and the `compiler.cpp.extra_flags` property are copied from
+`ethoscope/hardware/interfaces/firmware.py`: the accessory must run without the
+ethoscope package.
+Fixed after the hardware run: finding the board after the upload could pick another
+attached board (same USB id, or the only one listed) and run the test on it; ports of the
+boards not chosen are now left out. The retry runs only after a non-zero exit, not after
+a timeout, when avrdude may still hold the port. The board was unplugged at 10:01, after
+the last run.
+- [x] (user request) Warn when the board already runs this firmware and configuration, or a
+      newer one: not flashed unless confirmed at the terminal or `--force`; still tested.
+      Same version with another PCB/module is a change and is flashed. 71 tests.
+- [x] (user report 2026-11-25: "not working with some boards?", avrdude `jtagmkII_getsync(): sign-on
+      command: status -1` on a second Nano Every, EBBC8FA6…, on /dev/ttyACM2). Found three things:
+  - **Sign-on failure**: ArduinoCore-megaavr#124, open since 2022. On Linux the Nano Every's
+    SAMD11 bridge often ignores the jtag2updi sign-on on the first uploads after plug-in; later
+    ones work until it is unplugged. Reproduced read-only (1200 touch + avrdude, no `-U`/`-e`): 13
+    failed sign-ons, then after more touches the signature (0x1e9651) read at 3 s, 0.5 s and 1 s
+    pauses, so the pause is not the cause. avrdude alone retries 33 times over 165 s (measured on a
+    silent pty), which is why the old single retry never ran: the board was unplugged after ~47 s
+    both times. Now: an attempt is stopped after 3 failed sign-ons (nothing written yet) and
+    retried, up to 3 attempts. Verified read-only on the EBBC board freshly replugged at
+    19:33:05 (tool's sequence, avrdude without -U): T read as FW 1.00 / PCB 10 / SD; attempt 1
+    failed and was stopped after 15 s with no avrdude left; attempt 2 signed on in 1 s.
+  - **Orphaned avrdude**: arduino-cli starts avrdude in its own process group, so neither Ctrl-C
+    nor the tool's timeout reached it, and avrdude 6.3 spins forever on a vanished port. Two were
+    found at 100% CPU: since 24 Nov 10:06 (the E809 board, replugged at 10:05:47 and pulled at
+    10:06:50, not "unplugged at 10:01" as noted above) and since 19:20:58 today. Killing them was
+    left to the user. `arduino_cli.run()` now starts arduino-cli in its own session and kills the
+    session (`pkill -s`) on timeout, Ctrl-C or give-up.
+  - **FW-1.00 boards looked blank**: the 2023 firmware answers `T` with a single-quoted Python
+    dict and `module_name` only; the device reads it with `eval()` (firmware.py
+    `_interrogate_arduino`, worth replacing with `ast.literal_eval` separately). The tool now
+    falls back to `ast.literal_eval` and numbers the module by its name.
+  - Split: `arduino_cli.py` (commands, run), tests split by module (530-line file over the
+    limit): test_multimodule_board.py, test_arduino_cli.py, test_flash_multimodule.py, shared
+    helpers in tests/fixtures/multimodule.py. 81 tests.
+- [ ] A real flash through the tool on a freshly plugged Nano Every (only the read-only probe so far).
+- [ ] `firmware.py` `_interrogate_arduino` runs `eval()` on whatever the serial port sends.
+- [x] (user request 2026-11-25) Port auto-detection in `test_multimodule.py`: without a port it
+      lists USB serial ports with pyserial (no arduino-cli needed), keeps the Arduino-vendor ones
+      (0x2341, 0x2a03) when there are any, so a DAM monitor interface on ttyUSB0 is neither asked
+      about nor sent `T`; one is taken, several are asked about at a terminal, else it fails with
+      the list. `ask`/`choose_board` moved from flash_multimodule.py to the new `board_choice.py`
+      so both scripts share them. Tests in test_board_choice.py (93 in the four files). Checked
+      without a board (fails cleanly, from any directory); not yet run with a board attached.

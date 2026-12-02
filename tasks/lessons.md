@@ -54,3 +54,19 @@ depends on filesystem permissions and sudoers that are not part of the device AP
 **How to apply:** when a feature needs the device to do something, add a device route (and a
 pure helper in `ethoscope/utils/`), a scanner method, and a node API that orchestrates. If it
 needs information the node lacks, add a GET route that returns it. Reserve SSH for rsync.
+
+## A retry behind the child's own retry loop never runs (2026-11-25)
+
+flash_multimodule.py retried a failed Nano Every upload once, after arduino-cli exited
+non-zero. avrdude alone retries the failed sign-on 33 times over 165 s before it exits, so
+the tool's retry came after almost three minutes of `status -1` lines. Nobody waited that
+long: the board was unplugged after ~47 s, twice, which also left avrdude spinning on the
+vanished port, out of reach of Ctrl-C (arduino-cli gives it its own process group).
+
+**Why:** the retry was written from one observation ("the identical second command worked")
+without measuring how long the first command takes to fail.
+
+**How to apply:** before adding a retry around a tool, time its failure path (a silent pty
+stands in for a programmer that never answers). If it is slow, stop it on the failure
+signature in its output, not on a blanket timeout that could cut a write. And kill what it
+started, not just the process you started: check `ps -o pid,pgid,sid` on its children.
