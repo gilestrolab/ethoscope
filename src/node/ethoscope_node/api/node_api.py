@@ -394,17 +394,17 @@ class NodeAPI(BaseAPI):
         self.logger.info(f"Executing command: {cmd}")
 
         try:
+            # Reason: one merged pipe. Reading stderr to EOF before touching stdout
+            # deadlocked any command printing more than a pipe buffer (~64 KiB) to
+            # stdout: it blocked writing, never closed stderr, and never finished.
             with subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 universal_newlines=True,
                 shell=True,
             ) as po:
-                for line in po.stderr:
-                    yield line
-                for line in po.stdout:
-                    yield line
+                yield from po.stdout
             yield "Done"
         except Exception as e:
             yield f"Error executing command: {e}"
