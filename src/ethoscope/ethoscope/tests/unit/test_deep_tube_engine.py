@@ -244,6 +244,26 @@ class TestPackagedModel:
         with pytest.raises(ValueError, match="checksum"):
             engine.load_model(tmp_path / "card.json")
 
+    def test_the_packaged_model_loads(self, monkeypatch):
+        monkeypatch.setattr(engine, "_model_problem", None)
+        assert engine.model_problem() == ""
+
+    def test_a_model_that_cannot_load_is_reported_once(self, monkeypatch):
+        calls = []
+
+        def broken(*_a, **_k):
+            calls.append(1)
+            raise ValueError("checksum does not match")
+
+        monkeypatch.setattr(engine, "_model_problem", None)
+        monkeypatch.setattr(engine, "load_model", broken)
+
+        first, second = engine.model_problem(), engine.model_problem()
+
+        assert first == second
+        assert "cannot be loaded" in first and "checksum" in first
+        assert len(calls) == 1
+
     def test_describe_names_the_model_and_the_shake_rule(self):
         info = json.loads(engine.describe(json.loads(engine.MODEL_CARD.read_text())))
         assert info["model"] == "fly_locator_tiny_s2_v5"

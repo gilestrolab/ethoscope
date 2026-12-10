@@ -108,6 +108,12 @@
                 <br>
                 <span class="fa fa-map-marker"></span> Location: {{device.experimental_info.current.location}}
                 <br>
+                <span ng-if="device.experimental_info.current.tracker.name"
+                      title="{{device.experimental_info.current.tracker.fallback}}">
+                    <span class="fa fa-crosshairs"></span> Tracking: {{trackerLabel(device.experimental_info.current.tracker.name)}}
+                    <span ng-if="device.experimental_info.current.tracker.fallback" class="text-muted">(DeepTube cannot track this setup)</span>
+                    <br>
+                </span>
                 <!-- Scheduled stop. Shown for tracking as well as recording since
                      #226: an experiment that has to be stopped by hand is a trip to
                      the lab. autostop_at is an absolute timestamp, so both the date

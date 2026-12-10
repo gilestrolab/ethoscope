@@ -144,6 +144,30 @@ def load_model(card_path: Path = MODEL_CARD) -> tuple[cv2.dnn.Net, dict]:
     return cv2.dnn.readNetFromONNX(str(onnx)), card
 
 
+_model_problem: str | None = None
+
+
+def model_problem() -> str:
+    """
+    Tell whether the packaged model can be loaded here, trying once per process.
+
+    A missing or altered model file, or an OpenCV without ``cv2.dnn``, would
+    otherwise fail only when the first Monitor builds its locator, after the
+    experiment's database exists.
+
+    Returns:
+        str: Why the model cannot be loaded, or ``""`` if it can.
+    """
+    global _model_problem
+    if _model_problem is None:
+        try:
+            load_model()
+            _model_problem = ""
+        except Exception as e:  # noqa: BLE001 - any failure means "cannot run"
+            _model_problem = f"its model cannot be loaded ({type(e).__name__}: {e})"
+    return _model_problem
+
+
 class BatchLocator:
     """Locate the fly in every tube of a frame with one network pass."""
 

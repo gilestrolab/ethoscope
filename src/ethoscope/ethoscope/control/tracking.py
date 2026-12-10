@@ -235,8 +235,10 @@ class ControlThread(Thread):
             (
                 "tracker",
                 {
-                    # The first is the default.
-                    "possible_classes": [AdaptiveBGModel, DeepTubeTracker],
+                    # The first is the default. Background subtraction stays for
+                    # experimental machines, and as the fallback for any setup
+                    # DeepTubeTracker cannot track (see _choose_tracker).
+                    "possible_classes": [DeepTubeTracker, AdaptiveBGModel],
                 },
             ),
             (
@@ -276,9 +278,13 @@ class ControlThread(Thread):
     # some classes do not need to be offered as choices to the user in normal conditions
     # these are shown only if the machine is not a PI
     _is_a_rPi = pi.isMachinePI() and pi.hasPiCamera() and not pi.isExperimental()
-    # The tracker is offered since there is a choice (AdaptiveBGModel or DeepTubeTracker);
-    # result_writer is always available.
-    _hidden_options = {"camera"}
+    # The tracker is offered only on experimental machines: everywhere else DeepTubeTracker
+    # runs, falling back to background subtraction where it cannot. result_writer is
+    # always available.
+    _hidden_options = {"camera", "tracker"}
+
+    # Tracks any arena at any resolution; used when the chosen tracker cannot.
+    FALLBACK_TRACKER = AdaptiveBGModel
 
     for k in _option_dict:
         _option_dict[k]["class"] = _option_dict[k]["possible_classes"][0]
@@ -1208,17 +1214,9 @@ class ControlThread(Thread):
             # Return None to indicate failure instead of raising exception
             return None
 
-        # Reason: a tracker that supports only some setups (DeepTubeTracker needs a
-        # tube arena at 1280x960) refuses here, before any database exists, through
-        # the same path as a failed ROI build, so the user reads why it cannot run
-        # rather than a traceback from the first frame.
-        check_setup = getattr(TrackerClass, "check_setup", None)
-        problem = check_setup(cam.resolution, rois) if callable(check_setup) else None
-        if problem:
-            logging.error(problem)
-            self._roi_build_error = problem
-            self._release_camera_after_failed_start(cam)
-            return None
+        TrackerClass, tracker_kwargs, tracker_fallback = self._choose_tracker(
+            TrackerClass, tracker_kwargs, cam.resolution, rois
+        )
 
         logging.info("Initialising monitor")
         cam.restart()
@@ -1232,6 +1230,11 @@ class ControlThread(Thread):
         )
 
         self._info["experimental_info"] = ExpInfoClass(**exp_info_kwargs).info_dic
+        # Shown on the node's tracking page, and stored with the run's metadata.
+        self._info["experimental_info"]["tracker"] = {
+            "name": TrackerClass.__name__,
+            "fallback": tracker_fallback,
+        }
 
         # Debug: log the final experimental_info
         logging.info(
@@ -1536,6 +1539,34 @@ class ControlThread(Thread):
             stimulator_kwargs,
             time_offset,
         )
+
+    def _choose_tracker(self, TrackerClass, tracker_kwargs, frame_size, rois):
+        """
+        Keep the chosen tracker if it can track this setup, else use the fallback.
+
+        DeepTubeTracker only tracks tube arenas at 1280x960 (and needs its model).
+        Any other setup is tracked with background subtraction instead of being
+        refused, and the choice is recorded where the run reads it back.
+
+        Args:
+            TrackerClass: The tracker chosen for the run (or the default).
+            tracker_kwargs (dict): Its arguments.
+            frame_size (tuple[int, int]): Camera frame ``(width, height)``.
+            rois (list): The experiment's ROIs.
+
+        Returns:
+            tuple: ``(TrackerClass, tracker_kwargs, fallback_reason)``; the reason is
+            ``""`` when the chosen tracker is kept.
+        """
+        check_setup = getattr(TrackerClass, "check_setup", None)
+        problem = check_setup(frame_size, rois) if callable(check_setup) else None
+        if not problem:
+            return TrackerClass, tracker_kwargs, ""
+
+        logging.warning(f"{problem}; tracking with {self.FALLBACK_TRACKER.__name__}")
+        self._option_dict["tracker"]["class"] = self.FALLBACK_TRACKER
+        self._option_dict["tracker"]["kwargs"] = {}
+        return self.FALLBACK_TRACKER, {}, problem
 
     def _detect_and_store_targets(self, cam):
         """

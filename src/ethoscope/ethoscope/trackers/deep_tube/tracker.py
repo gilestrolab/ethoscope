@@ -61,10 +61,11 @@ class SharedState:
 class DeepTubeTracker(BaseTracker):
     _description = {
         "overview": (
-            "A learned fly locator (a small neural network) for tube arenas. "
-            "Sub-pixel positions with little jitter on still flies, robust to "
-            "lighting, and it keeps finding dead or immobile flies. One animal per "
-            "tube; 20-tube arenas at 1280x960 only."
+            "The default tracker: a learned fly locator (a small neural network) "
+            "for tube arenas. Sub-pixel positions with little jitter on still flies, "
+            "robust to lighting, and it keeps finding dead or immobile flies. One "
+            "animal per tube, tube arenas at 1280x960; any other setup is tracked "
+            "with background subtraction instead."
         ),
         "arguments": [],
     }
@@ -97,6 +98,9 @@ class DeepTubeTracker(BaseTracker):
         """
         rects = [(r.idx, *r.rectangle) for r in rois]
         problems = engine.setup_problems(frame_size, rects)
+        model = engine.model_problem()
+        if model:
+            problems.append(model)
         if not problems:
             return None
         return "DeepTubeTracker cannot track this setup: " + "; ".join(problems)

@@ -287,7 +287,10 @@ class BackgroundModel:
 
 class AdaptiveBGModel(BaseTracker):
     _description = {
-        "overview": "The default tracker for fruit flies. One animal per ROI.",
+        "overview": (
+            "Background subtraction. One animal per ROI, any arena shape and "
+            "resolution; used automatically where DeepTubeTracker cannot track."
+        ),
         "arguments": [],
     }
 

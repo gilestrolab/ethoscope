@@ -2347,6 +2347,15 @@
         /**
          * Get a human-readable stimulator name from the class name
          */
+        /** How the tracking page names the tracker a run uses. */
+        var TRACKER_LABELS = {
+            DeepTubeTracker: 'DeepTube',
+            AdaptiveBGModel: 'background subtraction'
+        };
+        $scope.trackerLabel = function(className) {
+            return TRACKER_LABELS[className] || className;
+        };
+
         $scope.getReadableStimulatorName = function(className) {
             if (!className) return 'None';
 
