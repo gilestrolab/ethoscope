@@ -30,6 +30,7 @@ from ethoscope_node.scanner.incubator_scanner import IncubatorScanner
 from ethoscope_node.scanner.sensor_scanner import SensorScanner
 from ethoscope_node.utils.configuration import EthoscopeConfiguration, ensure_ssh_keys
 from ethoscope_node.utils.etho_db import ExperimentalDB
+from ethoscope_node.utils.node_runs import locate_download
 
 # Constants
 DEFAULT_PORT = 80
@@ -531,8 +532,28 @@ class EthoscopeNodeServer:
     def _serve_tmp_static(self, filepath):
         return bottle.static_file(filepath, root=self.tmp_imgs_dir)
 
+    def _download_roots(self) -> dict[str, str]:
+        """Every folder whose files the node may hand out for download."""
+        roots = {
+            "results": self.results_dir,
+            "videos": self.videos_dir,
+            "sensors": self.sensors_dir,
+        }
+        try:
+            for key, folder in self.config.content["folders"].items():
+                roots[f"config_{key}"] = folder.get("path")
+        except (AttributeError, KeyError, TypeError):
+            pass
+        return {k: v for k, v in roots.items() if v}
+
     def _serve_download(self, filepath):
-        return bottle.static_file(filepath, root="/", download=filepath)
+        # Reason: this used to serve any file from "/" (keys, /etc/shadow when run
+        # as root). Only the node's data folders are downloadable.
+        try:
+            root, rel = locate_download("/" + filepath, self._download_roots())
+        except ValueError:
+            return bottle.HTTPError(403, "Only files in the node's data folders")
+        return bottle.static_file(rel, root=root, download=os.path.basename(rel))
 
     def _get_favicon(self):
         return self._serve_static("img/favicon.ico")
