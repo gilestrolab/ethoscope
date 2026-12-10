@@ -19,7 +19,7 @@ holds up across lighting setups. It replaces or complements AdaptiveBGModel, whi
   threshold of 1.0 corresponds to only ~0.52 px of true motion.
 
 The new tracker is opt-in. AdaptiveBGModel stays the default and is not modified.
-**Superseded 2026-12-11:** DeepTubeTracker is now the default and the only tracker offered
+**Superseded 2026-12-10:** DeepTubeTracker is now the default and the only tracker offered
 (experimental ethoscopes keep the choice); setups it cannot track fall back to
 AdaptiveBGModel silently, and the tracking page shows which one runs.
 
