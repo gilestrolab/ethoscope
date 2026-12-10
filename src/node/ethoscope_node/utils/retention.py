@@ -27,9 +27,11 @@ deleted, whatever its age or whoever asks.
 import datetime
 import json
 import os
+import re
 import stat
 import tempfile
 
+from ethoscope_node.utils.device_storage import merged_chunks
 from ethoscope_node.utils.node_runs import (
     PRUNE_RECORD,
     is_valid_run_rel_dir,
@@ -39,6 +41,9 @@ from ethoscope_node.utils.node_runs import (
 DEFAULT_RETENTION_DAYS = 365
 ARRIVAL_GRACE_S = 7 * 24 * 3600
 CHUNK_LIST_SUFFIX = ".mp4.json"
+
+# A chunk name fit for an rsync exclude line: no path separator, no wildcard.
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
 
 
 def retention_days(settings: dict | None) -> int:
@@ -282,6 +287,39 @@ def select_named(runs: list[dict], rel_dirs: list[str], now: float) -> dict:
     return {"selected": selected, "held": held, "unknown": unknown}
 
 
+def _run_dirs(root: str | None):
+    """
+    Yield ``(rel_dir, path)`` for every well-formed run folder under ``root``.
+
+    Walks exactly three levels with ``scandir`` (machine id, name, date), never
+    following symlinks, so it costs a few thousand directory reads on a full node.
+    """
+    if not root or not os.path.isdir(root):
+        return
+    try:
+        machines = list(os.scandir(root))
+    except OSError:
+        return
+    for machine in machines:
+        if not machine.is_dir(follow_symlinks=False):
+            continue
+        try:
+            names = list(os.scandir(machine.path))
+        except OSError:
+            continue
+        for name in names:
+            if not name.is_dir(follow_symlinks=False):
+                continue
+            try:
+                dates = list(os.scandir(name.path))
+            except OSError:
+                continue
+            for date in dates:
+                rel = f"{machine.name}/{name.name}/{date.name}"
+                if date.is_dir(follow_symlinks=False) and is_valid_run_rel_dir(rel):
+                    yield rel, date.path
+
+
 def prune_excludes(root: str | None) -> list[str]:
     """
     Return rsync exclude lines for every run under ``root`` that has a record.
@@ -293,37 +331,43 @@ def prune_excludes(root: str | None) -> list[str]:
         list[str]: Anchored ``/<machine_id>/<name>/<date>/`` lines, sorted, only for
         well-formed run paths, so no line can hold an rsync wildcard.
     """
-    lines: list[str] = []
-    if not root or not os.path.isdir(root):
-        return lines
-    try:
-        machines = os.scandir(root)
-    except OSError:
-        return lines
-    with machines:
-        for machine in machines:
-            if not machine.is_dir(follow_symlinks=False):
-                continue
-            try:
-                names = list(os.scandir(machine.path))
-            except OSError:
-                continue
-            for name in names:
-                if not name.is_dir(follow_symlinks=False):
-                    continue
-                try:
-                    dates = list(os.scandir(name.path))
-                except OSError:
-                    continue
-                for date in dates:
-                    rel = f"{machine.name}/{name.name}/{date.name}"
-                    if (
-                        date.is_dir(follow_symlinks=False)
-                        and is_valid_run_rel_dir(rel)
-                        and os.path.isfile(os.path.join(date.path, PRUNE_RECORD))
-                    ):
-                        lines.append(f"/{rel}/")
+    return sorted(
+        f"/{rel}/"
+        for rel, path in _run_dirs(root)
+        if os.path.isfile(os.path.join(path, PRUNE_RECORD))
+    )
+
+
+def merged_chunk_excludes(root: str | None) -> list[str]:
+    """
+    Return rsync exclude lines for chunks a merged video holds and the node deleted.
+
+    The nightly merge deletes chunks once their video has settled
+    (``accessories/h264_to_mp4.py``); its chunk list is the record that they went on
+    purpose, as ``.pruned.json`` is for whole runs. Only lists whose video is still on
+    the node count (``device_storage.merged_chunks``, the rule Free up space uses), and
+    only chunks missing on the node are excluded: present ones rsync still checks.
+
+    Args:
+        root (str | None): A node data root (videos).
+
+    Returns:
+        list[str]: Anchored ``/<machine_id>/<name>/<date>/<chunk>`` lines, sorted;
+        chunk names that could read as an rsync pattern are skipped.
+    """
+    lines = []
+    for rel, path in _run_dirs(root):
+        for chunk in merged_chunks(path):
+            if SAFE_NAME_RE.match(chunk) and not os.path.lexists(
+                os.path.join(path, chunk)
+            ):
+                lines.append(f"/{rel}/{chunk}")
     return sorted(lines)
+
+
+def backup_excludes(root: str | None) -> list[str]:
+    """Everything under ``root`` the node removed on purpose, for rsync to skip."""
+    return prune_excludes(root) + merged_chunk_excludes(root)
 
 
 def write_exclude_file(lines: list[str]) -> str | None:

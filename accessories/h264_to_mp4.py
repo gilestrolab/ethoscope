@@ -410,51 +410,121 @@ def crawl(root_path, extension="h264", force=False, user_fps=None,
     for folder in folders_to_process:
         process_video(folder, extension, user_fps)
 
-def purge_h264_files(root_path, extension="h264"):
-    """
-    Delete the chunks a merged video is known to hold, and no others.
+# A merged video's chunks are deleted only once the merge has settled: video sync can
+# take days, and purging a video merged from chunks 1-21 while 22-202 were still on
+# their way would lock in the short video for good (merges only run from chunk 00001).
+DEFAULT_PURGE_AFTER_DAYS = 30
 
-    A chunk goes only when the video's chunk list names it at its current size. A video
-    without a list (merged before lists were written) may lack chunks that arrived after
-    it, so its folder is left alone; ``--force`` re-merges it and writes the list.
+
+def merged_at(video_path):
+    """
+    When a merged video was written, from its chunk list.
+
+    Args:
+        video_path (str): Path of the merged .mp4.
+
+    Returns:
+        float | None: Epoch seconds from the list's ``merged_at`` (local time), else
+        the list file's mtime, else None.
+    """
+    manifest = read_manifest(video_path) or {}
+    try:
+        return time.mktime(time.strptime(manifest["merged_at"], "%Y-%m-%dT%H:%M:%S"))
+    except (KeyError, TypeError, ValueError):
+        try:
+            return os.path.getmtime(video_path + MANIFEST_SUFFIX)
+        except OSError:
+            return None
+
+
+def purge_h264_files(root_path, extension="h264",
+                     purge_after_days=DEFAULT_PURGE_AFTER_DAYS, verbose=True, now=None):
+    """
+    Delete the chunks of merged videos that have settled, and no others.
+
+    A folder's chunks go only when (1) a chunk list names every chunk in the folder at
+    its current size, so nothing arrived after the merge (if something did, a re-merge
+    is due first), and (2) the newest merge in the folder is at least
+    ``purge_after_days`` old. A video without a list (merged before lists were
+    written) may lack chunks that arrived after it, so its folder is left alone;
+    ``--force`` re-merges it and writes the list.
+
+    The node's backup skips the chunks a list names once they are gone from the node
+    (``ethoscope_node.utils.retention.merged_chunk_excludes``), so they are not copied
+    back from an ethoscope that still holds them.
 
     Args:
         root_path (str): Root of the video folders.
         extension (str): Chunk file extension.
+        purge_after_days (float): How long a merge must have settled; 0 = no wait.
+        verbose (bool): Print a line per folder and chunk; else only the summary.
+        now (float | None): Current time, for testing.
+
+    Returns:
+        dict: ``deleted`` (chunks), ``freed_bytes``, ``videos`` (folders purged),
+        ``waiting`` (folders not settled yet), ``kept_no_list`` (folders whose video
+        has no chunk list).
     """
-    print(f"Starting purge process in root path: {root_path}")
+    now = time.time() if now is None else now
+    stats = {"deleted": 0, "freed_bytes": 0, "videos": 0, "waiting": 0, "kept_no_list": 0}
+    say = print if verbose else (lambda *a, **k: None)
+
+    say(f"Starting purge process in root path: {root_path}")
     all_folders = [x[0] for x in os.walk(root_path)]
     folders_with_mp4 = [p for p in all_folders if glob(os.path.join(p, "*.mp4"))]
-    total_folders = len(folders_with_mp4)
 
-    print(f"Found {total_folders} folders with .mp4 files.")
-
-    for idx, folder in enumerate(folders_with_mp4, start=1):
-        listed = {}
+    for folder in folders_with_mp4:
+        chunks = list_chunks(folder, extension)
+        if not chunks:
+            continue
+        listed, newest_merge = {}, None
         for video in glob(os.path.join(folder, "*.mp4")):
             manifest = read_manifest(video)
-            if manifest is not None:
-                listed.update({c.get("name"): c.get("size") for c in manifest["chunks"]})
-        chunks = list_chunks(folder, extension)
+            if manifest is None:
+                continue
+            listed.update({c.get("name"): c.get("size") for c in manifest["chunks"]})
+            when = merged_at(video)
+            if when is not None:
+                newest_merge = when if newest_merge is None else max(newest_merge, when)
         if not listed:
-            if chunks:
-                print(f"[{idx}/{total_folders}] Keeping {len(chunks)} chunk(s) in {folder}: "
-                      "its video has no chunk list (re-merge with --force to write one)")
+            stats["kept_no_list"] += 1
+            say(f"Keeping {len(chunks)} chunk(s) in {folder}: its video has no chunk "
+                "list (re-merge with --force to write one)")
             continue
+
+        sizes = {name: os.path.getsize(os.path.join(folder, name)) for name in chunks}
+        stragglers = [name for name in chunks if listed.get(name) != sizes[name]]
+        if stragglers:
+            stats["waiting"] += 1
+            say(f"Keeping {len(chunks)} chunk(s) in {folder}: {len(stragglers)} not in "
+                "the merged video yet (a re-merge is due)")
+            continue
+        if newest_merge is None or now - newest_merge < purge_after_days * 86400:
+            stats["waiting"] += 1
+            say(f"Keeping {len(chunks)} chunk(s) in {folder}: merged less than "
+                f"{purge_after_days:g} days ago")
+            continue
+
+        stats["videos"] += 1
         for name in chunks:
             path = os.path.join(folder, name)
-            if listed.get(name) != os.path.getsize(path):
-                print(f"Keeping {path}: not in the merged video")
-                continue
             try:
                 os.remove(path)
-                print(f"Deleted: {path}")
-            except Exception as e:
+                stats["deleted"] += 1
+                stats["freed_bytes"] += sizes[name]
+                say(f"Deleted: {path}")
+            except OSError as e:
                 print(f"Failed to delete {path}: {e}")
 
-    print("Purge process completed.")
+    print(f"Purge: deleted {stats['deleted']} chunk(s) ({sizeof_fmt(stats['freed_bytes'])}) "
+          f"from {stats['videos']} merged video(s); {stats['waiting']} video(s) waiting "
+          f"to settle ({purge_after_days:g} days); {stats['kept_no_list']} without a "
+          "chunk list keep their chunks")
+    return stats
 
-if __name__ == '__main__':
+
+def main(argv=None):
+    """Merge finished recordings, then delete the chunks of settled merges."""
     # Get default path from environment variable
     default_videos_path = os.getenv("ETHOSCOPE_VIDEOS_DIR", "/ethoscope_data/videos")
 
@@ -464,27 +534,30 @@ if __name__ == '__main__':
     parser.add_option("-e", "--extension", dest="extension", default="h264", help="The extension of the video file chunks generated by the ethoscope")
     parser.add_option("--force", dest="force", default=False, help="Re-merge every folder whose chunks run from 00001 without a gap, even when its .mp4 looks current", action="store_true")
     parser.add_option("--fps", dest="fps", type="float", help="Override the auto-detection of FPS with a user-defined value")
-    parser.add_option("--purge", dest="purge", default=False, help="Delete the .h264 chunks a merged .mp4 is known to hold (listed in its .mp4.json)", action="store_true")
+    parser.add_option("--purge", dest="purge", default=False, help="Only delete chunks (no merging): those a settled merged video holds", action="store_true")
+    parser.add_option("--keep-chunks", dest="keep_chunks", default=False, help="Merge but do not delete any chunk afterwards", action="store_true")
+    parser.add_option("--purge-after-days", dest="purge_after_days", type="float", default=DEFAULT_PURGE_AFTER_DAYS, help=f"Delete a merged video's chunks only once it was merged this many days ago and nothing arrived since (default: {DEFAULT_PURGE_AFTER_DAYS}; 0 = no wait)")
     parser.add_option("--ignore-marker", dest="ignore_marker", default=False, help="Convert regardless of the recording.info marker / chunk age (process unfinished recordings too)", action="store_true")
     parser.add_option("--max-age-hours", dest="max_age_hours", type="float", default=6, help="For folders without a marker, only convert when the newest chunk is older than this many hours (default: 6)")
-    (options, args) = parser.parse_args()
+    (options, args) = parser.parse_args(argv)
     option_dict = vars(options)
 
     # Handle mutually exclusive options
-    actions = ['list', 'purge']
+    actions = ['list', 'purge', 'keep_chunks']
     selected_actions = [action for action in actions if option_dict.get(action)]
     if len(selected_actions) > 1:
-        parser.error("Options --list and --purge are mutually exclusive.")
+        parser.error("Options --list, --purge and --keep-chunks are mutually exclusive.")
 
     if option_dict['list']:
-        l = list_mp4s(option_dict['path'])
-        print("\n".join(l))
-        print("Found %s folders with mp4 files" % len(l))
-        os.sys.exit()
+        folders = list_mp4s(option_dict['path'])
+        print("\n".join(folders))
+        print(f"Found {len(folders)} folders with mp4 files")
+        return
 
     if option_dict['purge']:
-        purge_h264_files(option_dict['path'], extension=option_dict["extension"])
-        os.sys.exit()
+        purge_h264_files(option_dict['path'], extension=option_dict["extension"],
+                         purge_after_days=option_dict["purge_after_days"])
+        return
 
     crawl(
         option_dict['path'],
@@ -494,3 +567,10 @@ if __name__ == '__main__':
         ignore_marker=option_dict["ignore_marker"],
         max_age_hours=option_dict["max_age_hours"],
     )
+    if not option_dict['keep_chunks']:
+        purge_h264_files(option_dict['path'], extension=option_dict["extension"],
+                         purge_after_days=option_dict["purge_after_days"], verbose=False)
+
+
+if __name__ == '__main__':
+    main()

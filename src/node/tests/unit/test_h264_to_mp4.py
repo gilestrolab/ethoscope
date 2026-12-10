@@ -222,22 +222,118 @@ class TestProcessVideo:
         assert not [n for n in os.listdir(folder) if n.endswith((".part", ".tmp"))]
 
 
+DAY = 86400
+
+
 class TestPurge:
-    def test_deletes_only_listed_chunks_of_the_listed_size(self, tmp_path):
+    """Chunks go only once their merge has settled and holds every chunk present."""
+
+    def test_a_settled_merge_loses_its_chunks(self, tmp_path):
+        folder = str(tmp_path / "run")
+        names = _chunks(folder, 3)
+        _manifest(folder, names)
+
+        stats = h264_to_mp4.purge_h264_files(str(tmp_path), now=time.time() + 31 * DAY)
+
+        assert h264_to_mp4.list_chunks(folder) == []
+        assert stats["deleted"] == 3
+        assert stats["freed_bytes"] == 30
+        assert stats["videos"] == 1
+
+    def test_a_recent_merge_waits(self, tmp_path):
+        folder = str(tmp_path / "run")
+        names = _chunks(folder, 3)
+        _manifest(folder, names)
+
+        stats = h264_to_mp4.purge_h264_files(str(tmp_path), now=time.time() + 29 * DAY)
+
+        assert h264_to_mp4.list_chunks(folder) == names
+        assert stats["waiting"] == 1
+
+    def test_no_wait_when_asked(self, tmp_path):
+        folder = str(tmp_path / "run")
+        _manifest(folder, _chunks(folder, 2))
+
+        h264_to_mp4.purge_h264_files(str(tmp_path), purge_after_days=0)
+
+        assert h264_to_mp4.list_chunks(folder) == []
+
+    def test_a_chunk_that_arrived_after_the_merge_keeps_them_all(self, tmp_path):
+        """Chunks 1-2 merged, 3 arrived later: purging 1-2 would lock in a short video."""
         folder = str(tmp_path / "run")
         names = _chunks(folder, 3)
         _manifest(folder, names[:2])
+
+        stats = h264_to_mp4.purge_h264_files(str(tmp_path), now=time.time() + 60 * DAY)
+
+        assert h264_to_mp4.list_chunks(folder) == names
+        assert stats["waiting"] == 1
+
+    def test_a_chunk_that_changed_since_the_merge_keeps_them_all(self, tmp_path):
+        folder = str(tmp_path / "run")
+        names = _chunks(folder, 2)
+        _manifest(folder, names)
         with open(os.path.join(folder, names[1]), "ab") as f:
             f.write(b"grown")  # no longer the chunk that was merged
-        h264_to_mp4.purge_h264_files(str(tmp_path))
-        assert h264_to_mp4.list_chunks(folder) == names[1:]
+
+        h264_to_mp4.purge_h264_files(str(tmp_path), now=time.time() + 60 * DAY)
+
+        assert h264_to_mp4.list_chunks(folder) == names
 
     def test_a_video_without_a_list_keeps_its_chunks(self, tmp_path):
         folder = str(tmp_path / "run")
         names = _chunks(folder, 2)
         open(os.path.join(folder, "rec_merged.mp4"), "wb").write(b"mp4")
-        h264_to_mp4.purge_h264_files(str(tmp_path))
+
+        stats = h264_to_mp4.purge_h264_files(str(tmp_path), now=time.time() + 60 * DAY)
+
         assert h264_to_mp4.list_chunks(folder) == names
+        assert stats["kept_no_list"] == 1
+
+    def test_merged_at_falls_back_to_the_list_date(self, tmp_path):
+        folder = str(tmp_path / "run")
+        _manifest(folder, _chunks(folder, 1))
+        listed = os.path.join(folder, "rec_merged.mp4.json")
+        manifest = json.load(open(listed))
+        del manifest["merged_at"]
+        json.dump(manifest, open(listed, "w"))
+        os.utime(listed, (1_700_000_000, 1_700_000_000))
+
+        assert (
+            h264_to_mp4.merged_at(os.path.join(folder, "rec_merged.mp4"))
+            == 1_700_000_000
+        )
+
+
+class TestMain:
+    """What a plain run, --keep-chunks and --purge do."""
+
+    @pytest.fixture
+    def calls(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(h264_to_mp4, "crawl", lambda *a, **k: seen.append("crawl"))
+        monkeypatch.setattr(
+            h264_to_mp4,
+            "purge_h264_files",
+            lambda *a, **k: seen.append(("purge", k["purge_after_days"])),
+        )
+        return seen
+
+    def test_a_plain_run_merges_then_purges(self, calls):
+        h264_to_mp4.main(["-p", "/videos"])
+        assert calls == ["crawl", ("purge", 30)]
+
+    def test_keep_chunks_only_merges(self, calls):
+        h264_to_mp4.main(["-p", "/videos", "--keep-chunks"])
+        assert calls == ["crawl"]
+
+    def test_purge_only_purges_with_the_given_wait(self, calls):
+        h264_to_mp4.main(["-p", "/videos", "--purge", "--purge-after-days", "0"])
+        assert calls == [("purge", 0)]
+
+    def test_purge_and_keep_chunks_conflict(self, calls):
+        with pytest.raises(SystemExit):
+            h264_to_mp4.main(["--purge", "--keep-chunks"])
 
 
 if __name__ == "__main__":

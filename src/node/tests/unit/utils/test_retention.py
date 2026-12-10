@@ -277,6 +277,68 @@ class TestPruneExcludes:
             os.unlink(path)
 
 
+def _merged(run, chunks, video="v_merged.mp4", listed=None):
+    """A merged video in *run* whose chunk list names *listed* (default: *chunks*)."""
+    for name, size in chunks.items():
+        _make_file(os.path.join(run, name), size, OLD)
+    _make_file(os.path.join(run, video), 99, OLD)
+    with open(os.path.join(run, video + ".json"), "w") as f:
+        json.dump(
+            {
+                "video": video,
+                "merged_at": "2026-10-05T03:13:29",
+                "chunks": [
+                    {"name": n, "size": s} for n, s in (listed or chunks).items()
+                ],
+            },
+            f,
+        )
+
+
+class TestMergedChunkExcludes:
+    def test_only_listed_chunks_gone_from_the_node(self, roots):
+        run = _run_dir(roots, "videos", "2026-10-02_17-33-08")
+        _merged(run, {"c_00001.h264": 5, "c_00002.h264": 6, "c_00003.h264": 7})
+        os.unlink(os.path.join(run, "c_00001.h264"))
+        os.unlink(os.path.join(run, "c_00002.h264"))
+
+        lines = retention.merged_chunk_excludes(roots["videos"])
+
+        rel = f"{MACHINE}/{NAME}/2026-10-02_17-33-08"
+        assert lines == [f"/{rel}/c_00001.h264", f"/{rel}/c_00002.h264"]
+
+    def test_a_list_whose_video_is_gone_excludes_nothing(self, roots):
+        run = _run_dir(roots, "videos", "2026-10-02_17-33-08")
+        _merged(run, {"c_00001.h264": 5})
+        os.unlink(os.path.join(run, "c_00001.h264"))
+        os.unlink(os.path.join(run, "v_merged.mp4"))
+
+        assert retention.merged_chunk_excludes(roots["videos"]) == []
+
+    def test_unsafe_names_are_skipped(self, roots):
+        run = _run_dir(roots, "videos", "2026-10-02_17-33-08")
+        _merged(
+            run, {}, listed={"c_*.h264": 1, "../x_00001.h264": 1, "ok_00001.h264": 1}
+        )
+
+        lines = retention.merged_chunk_excludes(roots["videos"])
+
+        assert lines == [f"/{MACHINE}/{NAME}/2026-10-02_17-33-08/ok_00001.h264"]
+
+    def test_backup_excludes_combines_runs_and_chunks(self, roots):
+        pruned = _run_dir(roots, "videos", "2023-11-14_10-00-00")
+        _make_file(os.path.join(pruned, "a_00001.h264"), 1, OLD)
+        retention.prune_run(pruned, roots)
+        merged = _run_dir(roots, "videos", "2026-10-02_17-33-08")
+        _merged(merged, {"c_00001.h264": 5})
+        os.unlink(os.path.join(merged, "c_00001.h264"))
+
+        assert retention.backup_excludes(roots["videos"]) == [
+            f"/{MACHINE}/{NAME}/2023-11-14_10-00-00/",
+            f"/{MACHINE}/{NAME}/2026-10-02_17-33-08/c_00001.h264",
+        ]
+
+
 @pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
 class TestRsyncHonoursTheRecord:
     """Run the backup's own rsync flags between two folders, as device and node."""
@@ -314,3 +376,32 @@ class TestRsyncHonoursTheRecord:
 
         assert os.listdir(node / pruned_rel) == [node_runs.PRUNE_RECORD]
         assert sorted(os.listdir(node / kept_rel)) == ["new.db", "run.db"]
+
+    def test_purged_chunks_are_not_copied_back(self, tmp_path):
+        device = tmp_path / "device" / "videos"
+        node = tmp_path / "node" / "videos"
+        rel = f"{MACHINE}/{NAME}/2026-10-02_17-33-08"
+        for name in ("c_00001.h264", "c_00002.h264"):
+            _make_file(str(device / rel / name), 10, OLD)
+        node.mkdir(parents=True)
+        subprocess.run([*self.FLAGS, f"{device}/", str(node)], check=True)
+        # the merge lists chunk 1 only, then the purge deletes it on the node
+        _merged(str(node / rel), {}, listed={"c_00001.h264": 10})
+        os.unlink(node / rel / "c_00001.h264")
+        _make_file(str(device / rel / "c_00003.h264"), 10, OLD)
+
+        exclude = retention.write_exclude_file(retention.backup_excludes(str(node)))
+        try:
+            subprocess.run(
+                [*self.FLAGS, f"--exclude-from={exclude}", f"{device}/", str(node)],
+                check=True,
+            )
+        finally:
+            os.unlink(exclude)
+
+        assert sorted(os.listdir(node / rel)) == [
+            "c_00002.h264",
+            "c_00003.h264",
+            "v_merged.mp4",
+            "v_merged.mp4.json",
+        ]

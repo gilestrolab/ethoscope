@@ -345,8 +345,21 @@ temporary name, then the chunk list, last. It merges only chunks that run from
 It merges a folder again when chunks arrive that the list does not name. Without a
 `recording.info` marker it waits until no chunk has *arrived* (ctime) for six hours;
 mtime is the device's write time, which rsync preserves, so a lagging backup looks
-finished. `--purge` deletes only listed chunks of the listed size, and leaves alone
-any video merged before lists existed.
+finished.
+
+Each daily run then purges, deleting a folder's chunks only once its merge has
+**settled**: the chunk list names every chunk in the folder at its current size, and the
+newest merge there is at least 30 days old (`--purge-after-days`). Video sync can take
+days, and purging a video merged from chunks 1–21 while 22–202 were still arriving would
+lock in the short video for good, since merges only run from `00001`. A straggler makes a
+re-merge due, which resets the clock. Videos merged before lists existed keep their
+chunks (`--force` re-merges them and writes a list). `--keep-chunks` merges without
+purging; `--purge` purges without merging.
+
+The chunk list is the record that those chunks went on purpose: the backup excludes every
+listed chunk the node no longer holds (`retention.merged_chunk_excludes`), so they are not
+copied back from an ethoscope still holding them, and Free up space accepts them while the
+video is on the node.
 
 The backup runs one job per device at a time: a recording crossing a weak WiFi link
 takes hours, and a new job per cycle meant several rsyncs copying the same chunks.
