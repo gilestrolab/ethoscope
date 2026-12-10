@@ -76,106 +76,10 @@
     </div>
 
     <!-- Browse Files Section -->
-    <div ng-show="showOption == 'browse'" ng-cloak class="file-browser">
-        <div class="row">
-            <div class="col-12">
-    <h2>Files on the node</h2>
-    <div class="btn-group mb-3" role="group" aria-label="Data folder">
-        <button ng-repeat="root in browse_roots"
-                ng-click="browse(root)"
-                class="btn" style="text-transform:capitalize"
-                ng-class="current_root == root ? 'btn-primary' : 'btn-outline-primary'">
-            {{root}}
-        </button>
-    </div>
-    <div class="alert alert-info">
-        <p class="mb-2">Actions for selected files:</p>
-        <div class="btn-toolbar" role="toolbar" aria-label="File actions">
-            <button class="btn btn-success mr-2" ng-click="browse.download()" data-target="#downloadModal">
-                <span class="fa fa-download"></span> Download
-            </button>
-            <button class="btn btn-danger mr-2" data-target="#deleteModal" data-toggle="modal">
-                <span class="fa fa-trash"></span> Delete
-            </button>
-            <button ng-if="selected_all == false" class="btn btn-info ml-auto" ng-click="browse.toggleAll()">
-                <span class="fa fa-check-square-o"></span> Select All
-            </button>
-            <button ng-if="selected_all == true" class="btn btn-warning ml-auto" ng-click="browse.toggleAll()">
-                <span class="fa fa-square-o"></span> Deselect All
-            </button>
-        </div>
-    </div>
-    <div>
-    <span>Total files: <strong>{{filesObj.length}}</strong></span>
-    <p> You can sort the files clicking on the column name or filter with "search"</p>
-    </div>
-    <div id="controls" class="right">
+    <!-- Files on the node: runs grouped by ethoscope or month (nodeFilesService) -->
+    <div ng-if="showOption == 'browse'" ng-cloak class="file-browser"
+         ng-include="'/static/pages/partials/node-files.html'"></div>
 
-        <span class="fa fa-search"></span><span>Search: <input ng-model="searchText"></span>
-    </div>
-
-    <table id="" class="table table-striped">
-        <thead>
-            <th><a href="" ng-click="predicate = 'device_name'; reverse=false"><span class="fa fa-circle-o"></span> Device Name</a></th>
-        <th><a href="" ng-click="predicate = 'exp_date'; reverse=true"><span class="fa fa-calendar-o"></span> Exp Date</th>
-        <th><a href="" ng-click="predicate = 'file'; reverse=false"><span class="fa fa-file-o"></span> File</th>
-        <th><a href="" ng-click="predicate = 'size'; reverse=false"><span class="fa fa-file-o"></span> Size </th>
-        <th>Select </th>
-        </thead>
-        <tbody>
-            <tr ng-repeat="file in filesObj | filter:searchText | orderBy: predicate:reverse">
-                <td><a href="#/sm{{file.device_id}}" target="_blank">{{file.device_name}}</a></td>
-                <td>{{file.exp_date}}</td>
-                <td><a href="/download{{file.url}}" target="_blank">{{file.file}}</a></td>
-                <td>{{file.size}}</td>
-                <td> <input type="checkbox" checklist-model="selected.files" checklist-value="file"></td>
-            </tr>
-                </tbody>
-            </table>
-            </div>
-        </div>
-    </div>
-
-<!-- Modal download -->
-<div class="modal fade" id="downloadModal" tabindex="-1" role="dialog" aria-labelledby="downloadModal" aria-hidden="true">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
-        <h4 class="modal-title" id="myModalLabel">Download selected files as compresed zip file.</h4>
-      </div>
-      <div class="modal-body">
-       <ul>
-       <li ng-repeat="file in selected.files">{{file.file}}</li>
-       </ul>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
-        <a href="{{browse.download_url}}" target="_blank" type="button" class="btn btn-primary">Download as Zip</a>
-      </div>
-    </div>
-  </div>
-</div>
-<!-- Modal Delete -->
-<div class="modal fade" id="deleteModal" tabindex="-1" role="dialog" aria-labelledby="downloadModal" aria-hidden="true">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
-        <h4 class="modal-title" id="myModalLabel">Are you sure you want to remove the selected files?</h4>
-      </div>
-      <div class="modal-body">
-       <ul>
-       <li ng-repeat="file in selected.files">{{file.file}}</li>
-       </ul>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
-        <button ng-click="browse.remove_files()" type="button" class="btn btn-danger">Remove Selected</button>
-      </div>
-    </div>
-  </div>
-</div>
     <!-- Update Section -->
     <div ng-if="showOption=='update'" ng-cloak>
         <div class="row">
@@ -487,18 +391,3 @@
     </div>
 
 </div> <!-- Close container-fluid -->
-
-<script>
-    (function(){
-        console.log("table");
- table = $('#browse_table').DataTable({
-                            paging: true,
-                            searching: true,
-                            order:[2,'desc'],
-                            "oLanguage": {
-                                  "sSearch": "Filter Offers: "
-                            }
-
-                        });
-
-})();</script>
