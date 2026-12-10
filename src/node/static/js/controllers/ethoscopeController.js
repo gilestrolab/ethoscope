@@ -1767,6 +1767,10 @@
             return ethoscopeStorageService.selectedPaths($scope).length;
         };
 
+        $scope.storageSelectedPruned = function() {
+            return ethoscopeStorageService.selectedPrunedCount($scope);
+        };
+
         $scope.storageSelectedSize = function() {
             return ethoscopeStorageService.humanBytes(
                 ethoscopeStorageService.selectedBytes($scope));

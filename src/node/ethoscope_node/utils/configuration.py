@@ -292,6 +292,11 @@ class EthoscopeConfiguration:
         "device_options": {
             "enable_mysql_result_writer": False,  # Set to True to enable MariaDB/MySQL result writer option
         },
+        "retention": {
+            # Default age, in days, offered when deleting old runs from the node's
+            # files page. Nothing is ever deleted automatically. 0 = keep everything.
+            "days": 365,
+        },
     }
 
     REQUIRED_SECTIONS = [

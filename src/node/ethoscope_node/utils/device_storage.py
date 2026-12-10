@@ -35,6 +35,8 @@ only knowable from the classification above.
 import json
 import os
 
+from ethoscope_node.utils.node_runs import PRUNE_RECORD
+
 # rsync's --modify-window: filesystems disagree about mtime resolution, so compare
 # with a tolerance rather than for equality.
 MTIME_TOLERANCE_S = 2
@@ -98,7 +100,9 @@ def _read_text(path: str) -> str:
         return f.read()
 
 
-def _merged_chunks(node_run_dir: str, listdir, stat, read_text) -> dict[str, int]:
+def merged_chunks(
+    node_run_dir: str, listdir=os.listdir, stat=os.stat, read_text=_read_text
+) -> dict[str, int]:
     """
     Return the chunks the node's merged videos of this run are known to hold.
 
@@ -129,6 +133,39 @@ def _merged_chunks(node_run_dir: str, listdir, stat, read_text) -> dict[str, int
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return held
+
+
+def _pruned_record(node_run_dir: str, read_text) -> dict | None:
+    """
+    Return the node's record of files it deleted from this run on purpose.
+
+    Args:
+        node_run_dir (str): The node's copy of the run.
+        read_text: Callable returning a file's text.
+
+    Returns:
+        dict | None: ``{"pruned_at", "files": {name: (size, mtime)},
+        "chunks": {name: size}}``, or None when there is no readable record.
+    """
+    try:
+        record = json.loads(read_text(os.path.join(node_run_dir, PRUNE_RECORD)))
+        files = {
+            f["name"]: (int(f["size"]), float(f["mtime"]))
+            for f in record.get("files", [])
+            if isinstance(f, dict) and "name" in f
+        }
+        chunks = {
+            c["name"]: int(c["size"])
+            for c in record.get("chunks", [])
+            if isinstance(c, dict) and "name" in c
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return {
+        "pruned_at": str(record.get("pruned_at", "")),
+        "files": files,
+        "chunks": chunks,
+    }
 
 
 def classify_run(
@@ -168,6 +205,29 @@ def classify_run(
 
     missing: list[str] = []
     merged: dict[str, int] | None = None
+    # Reason: loaded on the first missing file only. A run the node deleted on
+    # purpose has a record naming each file it held; those count as backed up.
+    pruned: dict | None = None
+    pruned_loaded = False
+    from_record = 0
+
+    def _in_record(name: str, entry: dict) -> bool:
+        nonlocal pruned, pruned_loaded
+        if not pruned_loaded:
+            pruned = _pruned_record(node_run_dir, read_text)
+            pruned_loaded = True
+        if pruned is None:
+            return False
+        held = pruned["files"].get(name)
+        if held is not None:
+            size, mtime = held
+            return (
+                size == entry.get("size")
+                and abs(mtime - entry.get("mtime", 0)) <= MTIME_TOLERANCE_S
+            )
+        return name.endswith(".h264") and pruned["chunks"].get(name) == entry.get(
+            "size"
+        )
 
     for entry in run.get("files", []):
         name = entry.get("name", "")
@@ -190,9 +250,12 @@ def classify_run(
         except OSError:
             if name.endswith(".h264"):
                 if merged is None:
-                    merged = _merged_chunks(node_run_dir, listdir, stat, read_text)
+                    merged = merged_chunks(node_run_dir, listdir, stat, read_text)
                 if merged.get(name) == entry.get("size"):
                     continue
+            if _in_record(name, entry):
+                from_record += 1
+                continue
             missing.append(name)
             continue
 
@@ -207,6 +270,13 @@ def classify_run(
         result["reason"] = (
             f"Not backed up yet: {len(missing)} file(s) missing on the node. "
             "The backup service runs every 5 minutes."
+        )
+    elif from_record:
+        result["backed_up"] = True
+        result["pruned_on_node"] = True
+        when = (pruned or {}).get("pruned_at", "")[:10]
+        result["reason"] = (
+            f"Deleted from the node on {when}" if when else "Deleted from the node"
         )
     else:
         result["backed_up"] = True

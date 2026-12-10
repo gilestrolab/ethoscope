@@ -221,6 +221,70 @@ class TestClassifyRun(unittest.TestCase):
 
         self.assertFalse(result["backed_up"])
 
+    # --- runs the node deleted on purpose (.pruned.json) ---------------------------
+
+    def _record(self, files=(), chunks=(), root="results", text=None):
+        """``texts`` holding a prune record for the run under *root*."""
+        body = text or json.dumps(
+            {"pruned_at": "2026-12-11T10:00:00", "files": files, "chunks": chunks}
+        )
+        return {node_path(".pruned.json", root): body}
+
+    def test_file_named_in_the_record_is_backed_up(self):
+        run = make_run([{"name": "a.db", "size": 300, "mtime": 1_782_143_000}])
+        texts = self._record([{"name": "a.db", "size": 300, "mtime": 1_782_143_001}])
+
+        result = self._classify(run, {}, texts=texts)
+
+        self.assertTrue(result["backed_up"])
+        self.assertTrue(result["pruned_on_node"])
+        self.assertEqual(result["reason"], "Deleted from the node on 2026-12-11")
+
+    def test_record_with_a_different_size_or_date_does_not_count(self):
+        run = make_run([{"name": "a.db", "size": 300, "mtime": 1_782_143_000}])
+        for held in (
+            {"name": "a.db", "size": 299, "mtime": 1_782_143_000},
+            {"name": "a.db", "size": 300, "mtime": 1_782_150_000},
+            {"name": "b.db", "size": 300, "mtime": 1_782_143_000},
+        ):
+            result = self._classify(run, {}, texts=self._record([held]))
+
+            self.assertFalse(result["backed_up"], held)
+            self.assertEqual(result["missing"], ["a.db"])
+
+    def test_chunk_named_in_the_record_is_backed_up(self):
+        texts = self._record(
+            chunks=[{"name": "c_00001.h264", "size": 10}], root="videos"
+        )
+
+        result = self._classify(self._video_run(), {}, texts=texts)
+
+        self.assertTrue(result["backed_up"])
+        self.assertTrue(result["pruned_on_node"])
+
+    def test_unreadable_record_counts_as_none(self):
+        run = make_run([{"name": "a.db", "size": 300, "mtime": 1_782_143_000}])
+
+        result = self._classify(run, {}, texts=self._record(text="{oops"))
+
+        self.assertFalse(result["backed_up"])
+
+    def test_run_partly_on_the_node_and_partly_recorded(self):
+        run = make_run(
+            [
+                {"name": "a.db", "size": 300, "mtime": 1_782_143_000},
+                {"name": "b.txt", "size": 0, "mtime": 1_782_000_000},
+            ]
+        )
+        texts = self._record([{"name": "a.db", "size": 300, "mtime": 1_782_143_000}])
+
+        result = self._classify(
+            run, {node_path("b.txt"): (0, 1_782_000_000)}, texts=texts
+        )
+
+        self.assertTrue(result["backed_up"])
+        self.assertTrue(result["pruned_on_node"])
+
     def test_unknown_root_is_never_deletable(self):
         run = make_run([{"name": "a.db", "size": 1, "mtime": 1}], root="sensors")
         result = self._classify(run, {})

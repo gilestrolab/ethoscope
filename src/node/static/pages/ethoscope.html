@@ -929,7 +929,8 @@
                                         </td>
                                         <td>{{storageHuman(run.size_bytes)}}</td>
                                         <td>
-                                            <span ng-if="run.backed_up" class="text-success"><span class="fa fa-check"></span> Backed up</span>
+                                            <span ng-if="run.backed_up && !run.pruned_on_node" class="text-success"><span class="fa fa-check"></span> Backed up</span>
+                                            <span ng-if="run.pruned_on_node" class="text-warning" title="The node deleted its copy on purpose; this is the last copy unless archived elsewhere"><span class="fa fa-archive"></span> {{run.reason}}</span>
                                             <span ng-if="!run.backed_up" class="text-muted" title="{{run.missing.join(', ')}}">{{run.reason}}</span>
                                         </td>
                                     </tr>
@@ -948,7 +949,12 @@
                     <div class="alert alert-warning">
                         <span class="fa fa-exclamation-triangle"></span>
                         Delete {{storageSelectedCount()}} experiment(s) from {{device.name}}, freeing {{storageSelectedSize()}}?
-                        The data stays on the node; this only removes the copies on the ethoscope.
+                        <span ng-if="!storageSelectedPruned()">The data stays on the node; this only removes the copies on the ethoscope.</span>
+                    </div>
+                    <div ng-if="storageSelectedPruned()" class="alert alert-danger">
+                        <span class="fa fa-exclamation-circle"></span>
+                        {{storageSelectedPruned()}} of these were deleted from the node already:
+                        this removes the last copy, unless it is archived elsewhere.
                     </div>
                 </div>
 

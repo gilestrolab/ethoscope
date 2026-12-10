@@ -76,6 +76,7 @@ from dataclasses import dataclass
 from ethoscope_node.backup.mysql import DBNotReadyError, MySQLdbToSQLite
 from ethoscope_node.utils.configuration import get_ssh_key_paths
 from ethoscope_node.utils.network import open_http_url
+from ethoscope_node.utils.retention import prune_excludes, write_exclude_file
 from ethoscope_node.utils.video_helpers import list_local_video_files
 
 # A table name is the one part of a query that cannot be bound as a parameter,
@@ -1159,9 +1160,22 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
         import re
         import subprocess
 
+        exclude_file = None
         try:
             # Ensure destination directory exists
             os.makedirs(destination_dir, exist_ok=True)
+
+            # Reason: a run deleted from the node on purpose keeps a .pruned.json
+            # record. rsync keeps no state, so without excluding those runs it would
+            # copy them straight back from any ethoscope that still holds them.
+            pruned_runs = prune_excludes(destination_dir)
+            exclude_file = write_exclude_file(pruned_runs)
+            exclude_args = [f"--exclude-from={exclude_file}"] if exclude_file else []
+            if pruned_runs:
+                self._logger.info(
+                    f"[{self._device_id}] {operation_name}: skipping "
+                    f"{len(pruned_runs)} run(s) deleted on the node"
+                )
 
             # Construct rsync command with enhanced verbosity for file size capture
             rsync_source = f"ethoscope@{self._ip}:{source_dir}"
@@ -1175,6 +1189,7 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
                 "--exclude=*.db-shm",  # exclude SQLite shared memory files (temporary)
                 "--exclude=*.db-wal",  # exclude SQLite write-ahead log files (temporary)
                 "--exclude=*.db-journal",  # exclude SQLite rollback journal files (temporary)
+                *exclude_args,  # runs deleted on the node (see above)
                 "--timeout=300",  # 5 minute timeout
                 "-e",
                 f"ssh -i {private_key_path} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",  # SSH key authentication
@@ -1384,6 +1399,11 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
             # the rsync must not outlive it.
             self.terminate()
             self._process = None
+            if exclude_file:
+                try:
+                    os.unlink(exclude_file)
+                except OSError:
+                    pass
 
     def _checkpoint_sqlite_databases(
         self, private_key_path: str, source_dir: str = "/ethoscope_data/results/"

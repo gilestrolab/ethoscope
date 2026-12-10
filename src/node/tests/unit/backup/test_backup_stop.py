@@ -8,6 +8,7 @@ it 90 s later. The unit was left failed, and the node had no results backup for 
 """
 
 import json
+import os
 import subprocess
 import time
 from unittest.mock import Mock, patch
@@ -165,6 +166,62 @@ class TestRunningRsyncsEnd:
 
         assert rsync.wait(timeout=5) is not None
         assert job._process is None
+
+    def test_runs_deleted_on_the_node_are_excluded(self, tmp_path):
+        """rsync gets an --exclude-from naming recorded runs, removed afterwards."""
+        from ethoscope_node.utils.node_runs import PRUNE_RECORD
+
+        node_results = tmp_path / "results"
+        pruned = node_results / "aabbcc" / "ETHOSCOPE_012" / "2023-11-14_10-00-00"
+        pruned.mkdir(parents=True)
+        (pruned / PRUNE_RECORD).write_text("{}")
+        job = UnifiedRsyncBackupClass(DEVICE, str(node_results), str(tmp_path))
+        real_popen = subprocess.Popen
+        seen = {}
+
+        def popen(cmd, **kwargs):
+            exclude = [a for a in cmd if a.startswith("--exclude-from=")]
+            seen["args"] = exclude
+            if exclude:
+                path = exclude[0].split("=", 1)[1]
+                with open(path) as f:
+                    seen["lines"] = f.read().splitlines()
+                seen["path"] = path
+            return real_popen(["true"], **kwargs)
+
+        with patch("subprocess.Popen", side_effect=popen):
+            list(
+                job._rsync_directory(
+                    source_dir="/ethoscope_data/results/",
+                    destination_dir=str(node_results),
+                    private_key_path="/nonexistent",
+                    operation_name="results",
+                )
+            )
+
+        assert seen["lines"] == ["/aabbcc/ETHOSCOPE_012/2023-11-14_10-00-00/"]
+        assert not os.path.exists(seen["path"])
+
+    def test_no_exclude_file_without_deleted_runs(self, tmp_path):
+        job = UnifiedRsyncBackupClass(DEVICE, str(tmp_path), str(tmp_path))
+        real_popen = subprocess.Popen
+        seen = {}
+
+        def popen(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return real_popen(["true"], **kwargs)
+
+        with patch("subprocess.Popen", side_effect=popen):
+            list(
+                job._rsync_directory(
+                    source_dir="/ethoscope_data/results/",
+                    destination_dir=str(tmp_path / "results"),
+                    private_key_path="/nonexistent",
+                    operation_name="results",
+                )
+            )
+
+        assert not [a for a in seen["cmd"] if a.startswith("--exclude-from")]
 
 
 class TestTheServiceStopsWithinSeconds:

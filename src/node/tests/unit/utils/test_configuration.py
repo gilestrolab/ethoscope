@@ -338,6 +338,16 @@ class TestEthoscopeConfigurationMerge:
         assert alerts["min_free_gb_video"] == 10
         assert alerts["storage_percent_warning_ceiling_gb"] == 25
 
+    def test_merge_adds_the_retention_default_to_an_older_config(self):
+        """A config written before retention existed gets the 365-day default."""
+        config = EthoscopeConfiguration.__new__(EthoscopeConfiguration)
+        config._logger = MagicMock()
+
+        assert config._merge_with_defaults({})["retention"] == {"days": 365}
+        assert config._merge_with_defaults({"retention": {"days": 90}})[
+            "retention"
+        ] == {"days": 90}
+
     def test_merge_preserves_custom_values(self):
         """Test merging preserves custom values."""
         config = EthoscopeConfiguration.__new__(EthoscopeConfiguration)

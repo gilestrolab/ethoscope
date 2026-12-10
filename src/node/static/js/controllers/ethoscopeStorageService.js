@@ -119,6 +119,14 @@
                 return Object.keys(selected).filter(function(path) { return selected[path]; });
             },
 
+            /** How many ticked runs the node no longer holds (deleted there on purpose). */
+            selectedPrunedCount: function($scope) {
+                var selected = $scope.storage.selected || {};
+                return ($scope.storage.runs || []).filter(function(run) {
+                    return selected[run.path] && run.pruned_on_node;
+                }).length;
+            },
+
             /** Total size of the ticked runs, in bytes. */
             selectedBytes: function($scope) {
                 var selected = $scope.storage.selected || {};
