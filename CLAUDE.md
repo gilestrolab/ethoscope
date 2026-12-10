@@ -373,6 +373,63 @@ Note that deleted runs still appear in the device's `databases_info` (its cache 
 `/ethoscope_data/cache` is the run ledger and is left alone); they report
 `file_exists: false`, shown in the backup panel as "Not on device".
 
+## Node files and deleting old data
+
+Management -> Browse / Download Files lists the node's results, videos and sensors.
+It shows one line per *run* (an experiment's folder), grouped by ethoscope or by
+month, in collapsed sections. "By ethoscope" groups by name, then by machine id: a
+re-burned SD card gives a name a new id, so a name held by several ids opens onto one
+sub-section per id (its runs never merged); a name with one id opens straight onto its
+runs, the id on hover. UI copy states consequences only ("Deleted data cannot be
+recovered"); the mechanism below stays out of the page. A run's files are fetched only when it is opened. The
+old page returned every file and drew a row for each, about 16,000 on the production
+node, and was unusable. The folder walk itself takes 0.06 s; the browser was the slow part.
+
+Old data is deleted from the node **on demand only**, from the same page: either the
+runs the user ticks, or every run whose newest data is older than N days. N comes
+pre-filled from the node-wide `retention.days` setting (default 365).
+
+**A deleted run is never a bare `rm`.** The backup rsyncs each device's whole tree with
+no state, so a run simply removed from the node came straight back from any ethoscope
+still holding it. And once the node's copy was gone, Free up space could no longer
+verify the ethoscope's copy, so it could never clear it. `retention.prune_run()`
+therefore:
+
+1. writes `.pruned.json` into the run folder *before* deleting anything. The record
+   lists the name, size and mtime of every file, plus the chunks named by any merged
+   video's chunk list (`device_storage._merged_chunks` only trusts a list while its
+   video is on the node);
+2. deletes the files and keeps the folder.
+
+Two consumers read the record:
+
+- **the backup**: `_rsync_directory` passes `--exclude-from` with every recorded run
+  (`retention.prune_excludes`). It needs no device listing and no clock, and works with
+  any firmware;
+- **Free up space**: `classify_run` accepts a device file that the record names at the
+  same size and mtime, marking the run `pruned_on_node`. Its confirmation then warns
+  that this removes the last copy.
+
+A run's age is the newest mtime of the files the *ethoscope* wrote. Hidden files and
+`*.mp4` / `*.mp4.json` are node-written and are ignored; a nightly merge or a database
+check would otherwise make an old run look new. Runs whose newest ctime is under 7 days
+old are still arriving and are never deleted, not even by explicit selection. On the
+production node every ctime was reset on 2026-03-04, so a longer guard would have blocked
+everything.
+
+Files deleted by hand with `find -delete` leave no record and come back from any
+ethoscope that still has them. Use the page.
+
+| Where | What |
+|---|---|
+| `src/node/ethoscope_node/utils/node_runs.py` | per-run summaries of the node's folders; path validation (a copy of the device's `storage.py` rules) |
+| `src/node/ethoscope_node/utils/retention.py` | the record, `prune_run`, age/grace selection, rsync exclude lines |
+| `src/node/ethoscope_node/api/file_api.py` | `GET /browse/<root>`, `GET /browse/<root>/run`, `POST /browse/<root>/prune` (dry run, admin, lock, recomputed server-side), `POST /browse/<root>/remove_other`, `POST /browse/retention` |
+| `src/node/static/pages/partials/node-files.html`, `js/controllers/nodeFilesService.js` | the page |
+
+`GET /download/<path>` serves only files under the configured data folders. It used to
+serve any file from `/`, including the node's SSH private key.
+
 ## Updating the platform from the command line
 
 `accessories/update_platform.py` is the CLI equivalent of the web updater. It drives
