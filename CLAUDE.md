@@ -501,7 +501,7 @@ runs on, by shelling out to git and systemctl directly.
 The project uses GitHub Actions for continuous integration and deployment:
 
 **Workflows:**
-- **CI Workflow** (`.github/workflows/ci.yml`): Runs tests across Python 3.11-3.12, generates coverage reports
+- **CI Workflow** (`.github/workflows/ci.yml`): Runs tests across Python 3.13-3.14, generates coverage reports
 - **Code Quality** (`.github/workflows/quality.yml`): Linting, type checking, security scanning
 - **Release** (`.github/workflows/release.yml`): Automated releases from version tags
 

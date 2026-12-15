@@ -218,8 +218,8 @@ Configure branch protection for `dev` and `main`:
    - ✅ Require status checks to pass before merging
    - ✅ Require branches to be up to date before merging
 4. Required status checks:
-   - `Test Device Package (Python 3.11)`
-   - `Test Node Package (Python 3.11)`
+   - `Test Device Package (Python 3.13)`
+   - `Test Node Package (Python 3.13)`
    - `Lint Device Package`
    - `Lint Node Package`
    - `Security Scan`

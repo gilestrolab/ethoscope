@@ -135,7 +135,7 @@ Hooks include:
 - **Database Management**: SQLite and MySQL support with caching and resilience
 
 ### Infrastructure
-- **CI/CD**: Automated testing across Python 3.11-3.12, quality checks, and releases
+- **CI/CD**: Automated testing across Python 3.13-3.14, quality checks, and releases
 - **Testing**: 80%+ code coverage with unit, integration, and functional tests
 - **Docker**: Development environments for node, virtuascope, and sandbox testing
 - **Pre-commit Hooks**: Automated code formatting, linting, and security scanning
