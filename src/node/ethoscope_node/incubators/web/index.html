@@ -53,7 +53,7 @@
       <legend>Light schedule</legend>
       <label>Lights on <input name="lights_on" placeholder="09:00"></label>
       <label>Lights off <input name="lights_off" placeholder="21:00"></label>
-      <label>Period (hours) <input name="period_hours" type="number" min="1" max="48" value="24"></label>
+      <label>Period (hours) <input name="period_hours" type="number" min="1" max="48" step="0.5" value="24"></label>
       <label>Anchor (unix ts, blank = wall-clock) <input name="light_cycle_anchor" type="number" step="any"></label>
       <label>Fade-in (s) <input name="fade_in_seconds" type="number" min="0" value="1"></label>
       <label>Fade-out (s) <input name="fade_out_seconds" type="number" min="0" value="1"></label>

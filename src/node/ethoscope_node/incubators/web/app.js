@@ -24,7 +24,7 @@
     if (m === undefined || m === null) return 24;
     const n = parseInt(m, 10);
     if (!Number.isFinite(n)) return 24;
-    return Math.round(n / 60);
+    return Math.round(n / 60 * 100) / 100;
   }
 
   function tagDot(cls) {
@@ -204,7 +204,7 @@
       lights_on: form.lights_on.value,
       lights_off: form.lights_off.value,
       light_period_minutes:
-        parseInt(form.period_hours.value, 10) * 60 || 1440,
+        Math.round(parseFloat(form.period_hours.value) * 60) || 1440,
       light_cycle_anchor:
         form.light_cycle_anchor.value === ""
           ? null

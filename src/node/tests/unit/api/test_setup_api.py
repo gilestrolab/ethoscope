@@ -967,7 +967,7 @@ class TestSetupAPI(unittest.TestCase):
     def test_add_incubator_with_tcycle_autostamps_anchor(
         self, _mock_time, mock_db_class, mock_request
     ):
-        """Period != 1440 with no anchor → anchor auto-stamped to now()."""
+        """No light regime to start from → anchor auto-stamped to now()."""
         mock_request.json = {
             "name": "T21",
             "light_period_minutes": 1260,
@@ -982,6 +982,88 @@ class TestSetupAPI(unittest.TestCase):
         call_args = mock_db.addIncubator.call_args[1]
         self.assertEqual(call_args["light_period_minutes"], 1260)
         self.assertEqual(call_args["light_cycle_anchor"], 1715000000.0)
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    @patch("ethoscope_node.api.setup_api.time.time", return_value=1715000000.0)
+    def test_add_tcycle_without_anchor_starts_at_todays_lights_on(
+        self, _mock_time, mock_db_class, mock_request
+    ):
+        """Clock times + a non-24 h period, no anchor → ZT0 is today's lights-on."""
+        mock_request.json = {
+            "name": "T28",
+            "light_period_minutes": 1680,
+            "lights_on": "09:00",
+            "lights_off": "21:00",
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 1
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        call_args = mock_db.addIncubator.call_args[1]
+        # 1715000000 is 2024-05-06 12:53:20 UTC; that day's 09:00 UTC:
+        self.assertEqual(call_args["light_cycle_anchor"], 1714986000.0)
+        self.assertEqual(call_args["lights_on"], "00:00")
+        self.assertEqual(call_args["lights_off"], "12:00")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_tcycle_with_anchor_keeps_times(self, mock_db_class, mock_request):
+        """A supplied anchor is the caller's choice; the offsets are left alone."""
+        mock_request.json = {
+            "name": "T28",
+            "light_period_minutes": 1680,
+            "light_cycle_anchor": 1714986000,
+            "lights_on": "00:00",
+            "lights_off": "14:00",
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 1
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        call_args = mock_db.addIncubator.call_args[1]
+        self.assertEqual(call_args["light_cycle_anchor"], 1714986000.0)
+        self.assertEqual(call_args["lights_on"], "00:00")
+        self.assertEqual(call_args["lights_off"], "14:00")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    @patch("ethoscope_node.api.setup_api.time.time", return_value=1715000000.0)
+    def test_update_to_tcycle_carries_on_from_the_24h_regime(
+        self, _mock_time, mock_db_class, mock_request
+    ):
+        """24 h → 28 h with no anchor: ZT0 is today's lights-on, even across midnight."""
+        mock_request.json = {
+            "original_name": "Box1",
+            "light_period_minutes": 1680,
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {
+            "name": "Box1",
+            "lights_on": "22:00",
+            "lights_off": "06:00",
+            "light_period_minutes": 1440,
+            "light_cycle_anchor": None,
+        }
+        mock_db.updateIncubator.return_value = 1
+        self.mock_server.device_scanner.get_all_devices_info.return_value = {}
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        call_args = mock_db.updateIncubator.call_args[1]
+        self.assertEqual(call_args["light_period_minutes"], 1680)
+        # 2024-05-06 22:00 UTC
+        self.assertEqual(call_args["light_cycle_anchor"], 1715032800.0)
+        self.assertEqual(call_args["lights_on"], "00:00")
+        self.assertEqual(call_args["lights_off"], "08:00")
 
     @patch("bottle.request")
     @patch("ethoscope_node.api.setup_api.ExperimentalDB")

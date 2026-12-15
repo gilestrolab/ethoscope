@@ -256,6 +256,37 @@
             return live.light_level > 0;
         };
 
+        // What the lights are doing now and when they next change, for the
+        // table: {on, text, next, manual} or null when there is no regime.
+        // It follows the schedule; only a manual override on a linked unit
+        // is read from the unit itself, since that is the one case where the
+        // schedule is knowingly not what the panel is doing.
+        $scope.lightStatus = function(incubator) {
+            if (!incubator || !incubator.lights_on || !incubator.lights_off) return null;
+            var sched = window.EthoscopeLightCycle.status(
+                incubator.light_period_minutes, incubator.light_cycle_anchor,
+                incubator.lights_on, incubator.lights_off, Date.now());
+            if (!sched) return null;
+            var wait = sched.msToNext === null
+                ? null : window.EthoscopeLightCycle.durationLabel(sched.msToNext);
+            if ($scope.lightIsManual(incubator)
+                    && $scope.isLiveOnline($scope.liveForIncubator(incubator))) {
+                var on = $scope.lightIsOn(incubator);
+                return {
+                    on: on,
+                    manual: true,
+                    text: on ? 'Lights on' : 'Lights off',
+                    next: wait === null ? 'set by hand' : 'set by hand, schedule resumes in ' + wait
+                };
+            }
+            return {
+                on: sched.on,
+                manual: false,
+                text: sched.on ? 'Lights on' : 'Lights off',
+                next: wait === null ? 'constant light' : (sched.on ? 'off in ' : 'on in ') + wait
+            };
+        };
+
         // Refresh one unit's live snapshot straight from the firmware. The
         // scanner only polls every minute, too slow to reflect a command.
         var refreshLive = function(incubator) {
@@ -363,6 +394,15 @@
             return sensor;
         };
 
+        // The sensor's light reading, for the tooltip of the Live cell. It is
+        // a raw sensor value, not the state of the schedule, so it stays out
+        // of the row itself.
+        $scope.sensorLightTitle = function(incubator) {
+            var s = $scope.sensorReading(incubator);
+            return (s && s.light !== undefined && s.light !== null)
+                ? ' — light sensor reads ' + s.light : '';
+        };
+
         // Confirm delete incubator
         $scope.confirmDeleteIncubator = function(incubator) {
             $scope.incubatorToDelete = incubator;
@@ -392,6 +432,7 @@
         // Clear selected incubator (for add new). New incubators default to the
         // 'normal' category (manual, light only); binding a unit makes them smart.
         $scope.clearSelectedIncubator = function() {
+            $scope.cyclePlot = null;
             $scope.selectedIncubator = {
                 active: true,
                 type: 'normal',
@@ -402,6 +443,10 @@
                 lights_off: null,
                 light_period_hours: 24,
                 light_cycle_anchor: null,
+                light_hours: null,     // UI-only: light phase of a non-24 h cycle
+                anchor_date: null,     // UI-only: ZT0 as a Date
+                plot_days: null,       // UI-only: rows drawn (empty = automatic)
+                plot_from: null,       // UI-only: first day drawn (empty = automatic)
                 fade_in_seconds: 1,
                 fade_out_seconds: 1,
                 max_light: 100,
@@ -649,6 +694,172 @@
                 inc.lights_on = timeStringToDate('09:00');
                 inc.lights_off = timeStringToDate('21:00');
             }
+            $scope.onPeriodChanged();
+        };
+
+        // ---- Cycles that are not 24 h long -------------------------------
+        // The arithmetic lives in lightCycle.js. A cycle is saved with
+        // lights_on = 00:00, so ZT0 is the first lights-on and lights_off is
+        // the length of the light phase. All times are UTC.
+        var LightCycle = window.EthoscopeLightCycle;
+
+        function periodMinutesOf(inc) {
+            var hours = parseFloat(inc && inc.light_period_hours);
+            return (Number.isFinite(hours) && hours > 0) ? Math.round(hours * 60) : 1440;
+        }
+
+        $scope.isTCycle = function(inc) {
+            return !!inc && periodMinutesOf(inc) !== 1440;
+        };
+
+        // The same question for a stored record (period in minutes).
+        $scope.isTCycleRecord = function(rec) {
+            var p = parseInt(rec && rec.light_period_minutes, 10);
+            return Number.isFinite(p) && p > 0 && p !== 1440;
+        };
+
+        // "14 h light : 14 h dark" for the list, where the stored times of a
+        // non-24 h cycle are offsets and would read as clock times.
+        $scope.tCycleLabel = function(rec) {
+            var p = parseInt(rec.light_period_minutes, 10);
+            var n = LightCycle.normalise(p, Number(rec.light_cycle_anchor) || 0,
+                                         rec.lights_on, rec.lights_off);
+            return LightCycle.hoursLabel(n.lightMin) + ' h light : '
+                 + LightCycle.hoursLabel(p - n.lightMin) + ' h dark';
+        };
+
+        function lightMinutesOf(inc) {
+            var hours = parseFloat(inc.light_hours);
+            return Number.isFinite(hours) ? Math.round(hours * 60) : NaN;
+        }
+
+        function anchorMsOf(inc) {
+            return (inc.anchor_date instanceof Date && !isNaN(inc.anchor_date.getTime()))
+                ? inc.anchor_date.getTime() : null;
+        }
+
+        $scope.darkHours = function(inc) {
+            var dark = periodMinutesOf(inc) - lightMinutesOf(inc);
+            return (Number.isFinite(dark) && dark > 0) ? LightCycle.hoursLabel(dark) : '';
+        };
+
+        // Why the cycle cannot be saved as it stands ('' when it can).
+        $scope.cycleProblem = function(inc) {
+            if (!inc || !inc.light_regime || !$scope.isTCycle(inc)) return '';
+            return LightCycle.problem(periodMinutesOf(inc), lightMinutesOf(inc), anchorMsOf(inc));
+        };
+
+        // The usual lights-on, as minutes into the day. The time inputs hold
+        // it as a Date whose local hours are the HH:MM the user typed.
+        function usualLightsOnMinutes(inc) {
+            var m = LightCycle.hhmmToMinutes(dateToTimeString(inc.lights_on));
+            return m === null ? 9 * 60 : m;
+        }
+
+        // Fill ZT0: today's or tomorrow's usual lights-on, or this minute.
+        $scope.setAnchor = function(which) {
+            var inc = $scope.selectedIncubator;
+            var now = Date.now(), day = 86400000;
+            var ms;
+            if (which === 'now') {
+                ms = Math.floor(now / 60000) * 60000;
+            } else {
+                ms = Math.floor(now / day) * day + usualLightsOnMinutes(inc) * 60000
+                   + (which === 'tomorrow' ? day : 0);
+            }
+            inc.anchor_date = new Date(ms);
+            $scope.updateCyclePlot();
+        };
+
+        // Leaving 24 h for the first time: the light phase keeps its length
+        // and ZT0 is today's lights-on, so the new cycle carries on from the
+        // one the animals are already on.
+        $scope.onPeriodChanged = function() {
+            var inc = $scope.selectedIncubator;
+            if (inc && inc.light_regime && $scope.isTCycle(inc)) {
+                if (!Number.isFinite(parseFloat(inc.light_hours))) {
+                    var on = usualLightsOnMinutes(inc);
+                    var off = LightCycle.hhmmToMinutes(dateToTimeString(inc.lights_off));
+                    var light = (off === null) ? 720 : ((off - on) % 1440 + 1440) % 1440;
+                    inc.light_hours = (light || 720) / 60;
+                }
+                if (anchorMsOf(inc) === null) {
+                    $scope.setAnchor('today');
+                    return;
+                }
+            }
+            $scope.updateCyclePlot();
+        };
+
+        $scope.cyclePlot = null;
+        $scope.updateCyclePlot = function() {
+            var inc = $scope.selectedIncubator;
+            $scope.cyclePlot = (inc && inc.light_regime && $scope.isTCycle(inc))
+                ? LightCycle.plot(periodMinutesOf(inc), lightMinutesOf(inc), anchorMsOf(inc), Date.now(), {
+                      days: parseInt(inc.plot_days, 10),
+                      startMs: (inc.plot_from instanceof Date && !isNaN(inc.plot_from.getTime()))
+                          ? inc.plot_from.getTime() : null
+                  })
+                : null;
+        };
+
+        function escapeHtml(text) {
+            return String(text === null || text === undefined ? '' : text)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        // A sheet for the incubator door: the picture as drawn in the form,
+        // with the numbers needed to read it, opened in its own window and
+        // sent to the printer (or saved as PDF from the print dialog).
+        $scope.printCyclePlot = function() {
+            var inc = $scope.selectedIncubator;
+            var svg = document.querySelector('#incubatorModal .cycle-plot svg');
+            if (!inc || !$scope.cyclePlot || !svg) return;
+            var period = periodMinutesOf(inc), light = lightMinutesOf(inc);
+            var html = '<!doctype html><html><head><meta charset="utf-8">'
+                + '<title>' + escapeHtml(inc.name || 'Incubator') + ' light cycle</title>'
+                + '<style>'
+                + '@page { margin: 15mm; }'
+                + 'body { font-family: Helvetica, Arial, sans-serif; color: #111; margin: 0; }'
+                + 'h1 { font-size: 22pt; margin: 0 0 2mm; }'
+                + 'p { font-size: 11pt; margin: 0 0 1.5mm; }'
+                + 'svg { display: block; width: 100%; height: auto; max-height: 215mm; margin: 5mm 0 3mm; }'
+                + '.key { font-size: 10pt; } .small { font-size: 9pt; color: #555; }'
+                + '</style></head><body>'
+                + '<h1>' + escapeHtml(inc.name || 'Incubator') + '</h1>'
+                + '<p><strong>' + LightCycle.hoursLabel(period) + ' h cycle:</strong> '
+                + LightCycle.hoursLabel(light) + ' h light, '
+                + LightCycle.hoursLabel(period - light) + ' h dark</p>'
+                + '<p><strong>First lights-on (ZT0):</strong> '
+                + escapeHtml($scope.formatAnchor(anchorMsOf(inc) / 1000)) + '</p>'
+                + svg.outerHTML
+                + '<p class="key">One row per clock day. All times are UTC. '
+                + '<span style="color:#b8900f">&#9632;</span> lights on &nbsp;'
+                + '<span style="color:#39424e">&#9632;</span> lights off &nbsp;'
+                + '<span style="color:#d9534f">&#9660;</span> ZT0'
+                + ($scope.cyclePlot.hasBefore ? ' &nbsp; Pale: before ZT0.' : '') + '</p>'
+                + '<p class="key">' + escapeHtml($scope.cyclePlot.summary) + '</p>'
+                + '<p class="small">Printed ' + escapeHtml($scope.formatAnchor(Date.now() / 1000)) + '</p>'
+                + '</body></html>';
+            var win = window.open('', '_blank');
+            if (!win) {
+                alert('The browser blocked the print window. Allow pop-ups for this page and try again.');
+                return;
+            }
+            win.document.open();
+            win.document.write(html);
+            win.document.close();
+            // The "now" marker is true only at the moment of printing.
+            var nowLines = win.document.querySelectorAll('line[stroke="#1f8fff"]');
+            for (var i = 0; i < nowLines.length; i++) nowLines[i].parentNode.removeChild(nowLines[i]);
+            var todayLabels = win.document.querySelectorAll('text[font-weight="bold"]');
+            for (var j = 0; j < todayLabels.length; j++) {
+                todayLabels[j].setAttribute('font-weight', 'normal');
+                todayLabels[j].setAttribute('fill', '#777');
+            }
+            win.focus();
+            setTimeout(function() { win.print(); }, 250);
         };
 
         // Switching category in the modal: a box needs a parent (Room by
@@ -720,16 +931,46 @@
             $scope.selectedIncubator.light_regime =
                 !!($scope.selectedIncubator.lights_on && $scope.selectedIncubator.lights_off);
 
-            // Period: stored in minutes, edited in whole hours.
+            // Period: stored in minutes, edited in hours.
             var periodMin = parseInt(incubator.light_period_minutes, 10);
             if (!Number.isFinite(periodMin) || periodMin <= 0) periodMin = 1440;
-            $scope.selectedIncubator.light_period_hours = Math.round(periodMin / 60);
+            $scope.selectedIncubator.light_period_hours = periodMin / 60;
 
             // Anchor: keep raw unix timestamp (REAL in DB); template renders it.
             $scope.selectedIncubator.light_cycle_anchor =
                 (incubator.light_cycle_anchor !== undefined && incubator.light_cycle_anchor !== null)
                     ? Number(incubator.light_cycle_anchor)
                     : null;
+
+            // A non-24 h cycle is edited as ZT0 + hours of light. Its stored
+            // times are offsets, so the clock-time inputs (hidden meanwhile)
+            // are given the clock times of the first cycle instead.
+            $scope.selectedIncubator.light_hours = null;
+            $scope.selectedIncubator.anchor_date = null;
+            if (periodMin !== 1440 && $scope.selectedIncubator.light_cycle_anchor !== null
+                    && $scope.selectedIncubator.light_regime) {
+                var cycle = LightCycle.normalise(periodMin, $scope.selectedIncubator.light_cycle_anchor,
+                                                 incubator.lights_on, incubator.lights_off);
+                var zt0 = new Date(Math.round(cycle.anchorMs / 60000) * 60000);
+                var onMin = zt0.getUTCHours() * 60 + zt0.getUTCMinutes();
+                $scope.selectedIncubator.anchor_date = zt0;
+                // What was loaded, so an untouched cycle is saved back exactly
+                // as stored: the form rounds ZT0 to the minute, and a rounded
+                // value would count as an edit of a locked schedule.
+                $scope.selectedIncubator._storedCycle = {
+                    periodMin: periodMin,
+                    lightMin: cycle.lightMin,
+                    anchorMs: zt0.getTime(),
+                    lights_on: incubator.lights_on,
+                    lights_off: incubator.lights_off,
+                    anchor: $scope.selectedIncubator.light_cycle_anchor
+                };
+                $scope.selectedIncubator.light_hours = cycle.lightMin ? cycle.lightMin / 60 : null;
+                $scope.selectedIncubator.lights_on = timeStringToDate(LightCycle.minutesToHHMM(onMin));
+                $scope.selectedIncubator.lights_off =
+                    timeStringToDate(LightCycle.minutesToHHMM((onMin + cycle.lightMin) % 1440));
+            }
+            $scope.onPeriodChanged();
 
             // Phase-2 fade timing + peak brightness. Defaults match the firmware.
             $scope.selectedIncubator.fade_in_seconds =
@@ -766,30 +1007,6 @@
             return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
         };
 
-        // Re-stamp the cycle anchor on the server. Used to phase-lock a
-        // T-cycle (or a 24 h cycle) to "now". Blocked server-side if devices
-        // are running in this incubator.
-        $scope.resetIncubatorAnchor = function() {
-            var name = $scope.selectedIncubator._originalName || $scope.selectedIncubator.name;
-            if (!name) return;
-            $http.post('/setup/reset-incubator-anchor', { name: name })
-                .then(function(response) {
-                    if (response.data.result === 'success') {
-                        $scope.selectedIncubator.light_cycle_anchor =
-                            Number(response.data.light_cycle_anchor);
-                        loadIncubators();
-                    } else if (response.data.code === 'incubator_busy') {
-                        alert('Cannot reset cycle: device(s) currently running — '
-                              + (response.data.devices || []).join(', '));
-                    } else {
-                        alert('Error resetting cycle anchor: ' + (response.data.message || 'Unknown error'));
-                    }
-                })
-                .catch(function(error) {
-                    console.error('Error resetting cycle anchor:', error);
-                });
-        };
-
         // Save incubator (add or update)
         $scope.saveIncubator = function() {
             var data = $scope.selectedIncubator;
@@ -801,9 +1018,30 @@
             var lightsOff = data.light_regime ? dateToTimeString(data.lights_off) : '';
 
             // Period in hours → minutes. Reject NaN/non-finite back to 24h.
-            var hours = parseInt(data.light_period_hours, 10);
-            if (!Number.isFinite(hours) || hours <= 0) hours = 24;
-            var periodMinutes = hours * 60;
+            var periodMinutes = periodMinutesOf(data);
+
+            // A non-24 h cycle starts with lights-on at ZT0, so the stored
+            // offsets are 00:00 and the length of the light phase.
+            var anchor = null;
+            if (data.light_regime && periodMinutes !== 1440) {
+                var problem = $scope.cycleProblem(data);
+                if (problem) {
+                    alert(problem);
+                    return;
+                }
+                var stored = data._storedCycle;
+                if (stored && stored.periodMin === periodMinutes
+                        && stored.lightMin === lightMinutesOf(data)
+                        && stored.anchorMs === anchorMsOf(data)) {
+                    lightsOn = stored.lights_on;
+                    lightsOff = stored.lights_off;
+                    anchor = stored.anchor;
+                } else {
+                    lightsOn = '00:00';
+                    lightsOff = LightCycle.minutesToHHMM(lightMinutesOf(data));
+                    anchor = Math.round(anchorMsOf(data) / 1000);
+                }
+            }
 
             var onSuccess = function() {
                 $('#incubatorModal').modal('hide');
@@ -840,11 +1078,10 @@
                         (data.set_temp === null || data.set_temp === undefined || data.set_temp === '')
                             ? '' : Number(data.set_temp);
                 }
-                // Anchor is server-managed when period changes; only emit it
-                // explicitly if the user has one (so we don't accidentally
-                // clear an existing T-cycle anchor by omission).
-                if (data.light_cycle_anchor !== null && data.light_cycle_anchor !== undefined) {
-                    updatePayload.light_cycle_anchor = Number(data.light_cycle_anchor);
+                // ZT0 of a non-24 h cycle. A 24 h cycle has none; the server
+                // clears whatever was stored.
+                if (anchor !== null) {
+                    updatePayload.light_cycle_anchor = anchor;
                 }
 
                 $http.post('/setup/update-incubator', updatePayload)
@@ -879,6 +1116,9 @@
                 };
                 if ($scope.isSmart(data) && data.set_temp !== null && data.set_temp !== undefined && data.set_temp !== '') {
                     addPayload.set_temp = Number(data.set_temp);
+                }
+                if (anchor !== null) {
+                    addPayload.light_cycle_anchor = anchor;
                 }
 
                 $http.post('/setup/add-incubator', addPayload)

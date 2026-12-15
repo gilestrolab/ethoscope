@@ -621,14 +621,33 @@ class SetupAPI(BaseAPI):
         return moved
 
     @staticmethod
-    def _normalise_period_and_anchor(period_minutes, anchor):
-        """
-        Apply coherence rules between period and anchor.
+    def _hhmm_to_minutes(value):
+        """Minutes into the day for an ``HH:MM`` string, or None."""
+        try:
+            hours, minutes = str(value).strip().split(":")[:2]
+            total = int(hours) * 60 + int(minutes)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return total if 0 <= total < 1440 else None
 
-        - period 1440 (24h) implies anchor=None (legacy wall-clock midnight).
-        - period != 1440 with no anchor → stamp anchor=now (so all devices in
-          this incubator share the same ZT0 from this moment on).
-        - any other combination passes through unchanged.
+    @classmethod
+    def _normalise_light_cycle(cls, period_minutes, anchor, lights_on, lights_off):
+        """
+        Apply coherence rules between the period, the anchor and the times.
+
+        Returns ``(period, anchor, lights_on, lights_off)``.
+
+        - period 1440 (24h) implies anchor=None: lights on/off are clock times.
+        - period != 1440 with an anchor passes through. The times are offsets
+          from that anchor and the caller has chosen them.
+        - period != 1440 with no anchor: the times are still the clock times
+          of a 24 h day, so the cycle is made to start there. The anchor is
+          today's lights-on (UTC, the zone the ethoscopes keep) and the times
+          become offsets: 00:00, and the length of the light phase. ZT0 is
+          then the first lights-on, and the new cycle carries on from the 24 h
+          one the animals were on. It used to be stamped with the moment of
+          saving, which put the first lights-on ``lights_on`` hours after
+          whenever someone pressed the button.
         """
         try:
             period = int(period_minutes) if period_minutes is not None else 1440
@@ -638,14 +657,28 @@ class SetupAPI(BaseAPI):
             period = 1440
 
         if period == 1440:
-            return period, None
+            return period, None, lights_on, lights_off
 
-        if anchor is None:
-            return period, time.time()
-        try:
-            return period, float(anchor)
-        except (TypeError, ValueError):
-            return period, time.time()
+        if anchor is not None:
+            try:
+                return period, float(anchor), lights_on, lights_off
+            except (TypeError, ValueError):
+                pass
+
+        now = time.time()
+        on = cls._hhmm_to_minutes(lights_on)
+        off = cls._hhmm_to_minutes(lights_off)
+        if on is None or off is None:
+            # No light regime to carry on from (constant darkness).
+            return period, now, lights_on, lights_off
+        light = (off - on) % 1440
+        midnight = now - now % 86400
+        return (
+            period,
+            midnight + on * 60,
+            "00:00",
+            f"{light // 60:02d}:{light % 60:02d}",
+        )
 
     def _setup_add_incubator(self):
         """Add incubator."""
@@ -654,9 +687,11 @@ class SetupAPI(BaseAPI):
         try:
             db = ExperimentalDB()
 
-            period, anchor = self._normalise_period_and_anchor(
+            period, anchor, lights_on, lights_off = self._normalise_light_cycle(
                 data.get("light_period_minutes"),
                 data.get("light_cycle_anchor"),
+                data.get("lights_on", "").strip(),
+                data.get("lights_off", "").strip(),
             )
 
             incubator_data = {
@@ -665,8 +700,8 @@ class SetupAPI(BaseAPI):
                 "owner": data.get("owner", "").strip(),
                 "description": data.get("description", "").strip(),
                 "active": 1,
-                "lights_on": data.get("lights_on", "").strip(),
-                "lights_off": data.get("lights_off", "").strip(),
+                "lights_on": lights_on,
+                "lights_off": lights_off,
                 "light_period_minutes": period,
                 "light_cycle_anchor": anchor,
             }
@@ -845,7 +880,20 @@ class SetupAPI(BaseAPI):
                     if anchor_supplied
                     else current.get("light_cycle_anchor")
                 )
-                period, anchor = self._normalise_period_and_anchor(period_in, anchor_in)
+                period, anchor, lights_on, lights_off = self._normalise_light_cycle(
+                    period_in,
+                    anchor_in,
+                    update_data.get("lights_on", current.get("lights_on")),
+                    update_data.get("lights_off", current.get("lights_off")),
+                )
+                # The times change only when the server has just turned clock
+                # times into offsets from an anchor it chose.
+                if lights_on != update_data.get("lights_on", current.get("lights_on")):
+                    update_data["lights_on"] = lights_on
+                if lights_off != update_data.get(
+                    "lights_off", current.get("lights_off")
+                ):
+                    update_data["lights_off"] = lights_off
                 # Only emit fields that actually change to keep update minimal.
                 if period != current.get("light_period_minutes", 1440):
                     update_data["light_period_minutes"] = period
