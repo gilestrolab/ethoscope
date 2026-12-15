@@ -261,7 +261,26 @@
         // It follows the schedule; only a manual override on a linked unit
         // is read from the unit itself, since that is the one case where the
         // schedule is knowingly not what the panel is doing.
+        //
+        // The template watches the result, and Angular compares watched
+        // objects by identity: a fresh object on every call never settles and
+        // ends in $rootScope:infdig, which took the whole page down. So the
+        // same object is handed back for as long as what it says is unchanged.
+        var lightStatusCache = {};
         $scope.lightStatus = function(incubator) {
+            var fresh = computeLightStatus(incubator);
+            if (!incubator) return fresh;
+            var key = incubator.id !== undefined ? 'id:' + incubator.id : 'name:' + incubator.name;
+            var cached = lightStatusCache[key];
+            if (fresh && cached && cached.on === fresh.on && cached.manual === fresh.manual
+                    && cached.text === fresh.text && cached.next === fresh.next) {
+                return cached;
+            }
+            lightStatusCache[key] = fresh;
+            return fresh;
+        };
+
+        function computeLightStatus(incubator) {
             if (!incubator || !incubator.lights_on || !incubator.lights_off) return null;
             var sched = window.EthoscopeLightCycle.status(
                 incubator.light_period_minutes, incubator.light_cycle_anchor,
@@ -285,7 +304,7 @@
                 text: sched.on ? 'Lights on' : 'Lights off',
                 next: wait === null ? 'constant light' : (sched.on ? 'off in ' : 'on in ') + wait
             };
-        };
+        }
 
         // Refresh one unit's live snapshot straight from the firmware. The
         // scanner only polls every minute, too slow to reflect a command.
