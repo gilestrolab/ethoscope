@@ -274,7 +274,9 @@ class MySQLResultWriter(BaseResultWriter):
         rois,
         metadata=None,
         make_dam_like_table=True,
-        take_frame_shots=False,
+        # Reason: matches the default advertised in _description above, which the
+        # signature contradicted. See SQLiteResultWriter for the full note.
+        take_frame_shots=True,
         erase_old_db=True,
         sensor=None,
         db_host="localhost",
@@ -401,6 +403,16 @@ class MySQLResultWriter(BaseResultWriter):
 
             logging.info("Creating 'METADATA' table")
             self._create_table("METADATA", "field CHAR(100), value TEXT")
+            logging.info("Creating acquisition diagnostics table 'DIAGNOSTICS'")
+            self._create_table(self.DIAGNOSTICS_TABLE_NAME, self.DIAGNOSTICS_FIELDS)
+            logging.info("Creating light transitions table 'LIGHT_EVENTS'")
+            self._create_table(self.LIGHT_EVENTS_TABLE_NAME, self.LIGHT_EVENTS_FIELDS)
+            logging.info("Creating camera dropouts table 'CAMERA_EVENTS'")
+            self._create_table(self.CAMERA_EVENTS_TABLE_NAME, self.CAMERA_EVENTS_FIELDS)
+            logging.info("Creating exposure and gain table 'CAMERA_EXPOSURE'")
+            self._create_table(
+                self.CAMERA_EXPOSURE_TABLE_NAME, self.CAMERA_EXPOSURE_FIELDS
+            )
             logging.info("Creating 'START_EVENTS' table")
             self._create_table(
                 "START_EVENTS",

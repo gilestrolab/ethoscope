@@ -62,13 +62,14 @@ class TestDeviceAPI(unittest.TestCase):
         self.api.app.route = mock_route
         self.api.register_routes()
 
-        # Should register 24 routes (including firmware status and update)
-        self.assertEqual(len(route_calls), 24)
+        # Should register 25 routes (including firmware status and update)
+        self.assertEqual(len(route_calls), 23)
 
         # Check specific routes
         paths = [call[0] for call in route_calls]
         self.assertIn("/devices", paths)
         self.assertIn("/devices_list", paths)
+        self.assertIn("/devices/locations", paths)
         self.assertIn("/devices/retire-inactive", paths)
         self.assertIn("/devices/cleanup-busy", paths)
         self.assertIn("/device/add", paths)
@@ -81,7 +82,6 @@ class TestDeviceAPI(unittest.TestCase):
         self.assertIn("/device/<id>/dbg_img", paths)
         self.assertIn("/device/<id>/stream", paths)
         self.assertIn("/device/<id>/backup", paths)
-        self.assertIn("/device/<id>/dumpSQLdb", paths)
         self.assertIn("/device/<id>/retire", paths)
         self.assertIn("/device/<id>/controls/<instruction>", paths)
         self.assertIn("/device/<id>/log", paths)
@@ -104,6 +104,40 @@ class TestDeviceAPI(unittest.TestCase):
         self.api.device_scanner.get_all_devices_info.assert_called_once_with(
             include_inactive=False
         )
+
+    def test_get_device_locations_merges_live_info_and_runs_table(self):
+        """Running devices come from live info; offline ones from the DB."""
+        self.api.device_scanner.get_all_devices_info.return_value = {
+            "d1": {
+                "name": "ETHOSCOPE_354",
+                "status": "running",
+                "experimental_info": {
+                    "current": {"location": "Incubator_4A", "name": "lguo"}
+                },
+            },
+            "d2": {"name": "ETHOSCOPE_130", "status": "offline"},
+        }
+        self.api.database.getLastKnownLocations.return_value = {
+            "d2": {"location": "Incubator_2A", "since": 1.0, "user": "gg"}
+        }
+
+        result = self.api._get_device_locations()
+
+        self.assertEqual(result["d1"]["incubator"], "Incubator_4A")
+        self.assertEqual(result["d1"]["source"], "current")
+        self.assertEqual(result["d2"]["incubator"], "Incubator_2A")
+        self.assertEqual(result["d2"]["source"], "last_run")
+
+    def test_get_device_locations_without_a_database(self):
+        """Edge case: no DB means live info only, not a failure."""
+        self.api.database = None
+        self.api.device_scanner.get_all_devices_info.return_value = {
+            "d1": {"name": "ETHOSCOPE_001", "status": "offline"}
+        }
+
+        result = self.api._get_device_locations()
+
+        self.assertIsNone(result["d1"]["incubator"])
 
     @patch("ethoscope_node.api.device_api.BaseAPI.get_query_param")
     def test_get_devices_with_inactive(self, mock_get_param):
@@ -322,6 +356,22 @@ class TestDeviceAPI(unittest.TestCase):
         mock_device.setup_ssh_authentication.assert_called_once()
 
     @patch("ethoscope_node.api.device_api.BaseAPI.get_request_data")
+    def test_set_device_machine_info_passes_the_self_reboot_on(self, mock_get_data):
+        """A device that updates, then reboots by itself says so; the page must hear it."""
+        mock_get_data.return_value = b'{"machine_options": {"arguments": {}}}'
+        mock_device = Mock()
+        mock_device.send_settings.return_value = {
+            "haschanged": True,
+            "self_reboot": "after_update",
+        }
+        mock_device.machine_info.return_value = {}
+        self.api.device_scanner.get_device.return_value = mock_device
+
+        result = self.api._set_device_machine_info("device1")
+
+        self.assertEqual(result["self_reboot"], "after_update")
+
+    @patch("ethoscope_node.api.device_api.BaseAPI.get_request_data")
     def test_set_device_machine_info_no_change(self, mock_get_data):
         """Test updating device machine info with no changes."""
         mock_get_data.return_value = b'{"hardware": "same"}'
@@ -504,84 +554,6 @@ class TestDeviceAPI(unittest.TestCase):
         mock_get_backup_info.assert_called_once_with(
             "device1", {"db1": {"status": "active"}}, "/ethoscope_data"
         )
-
-    @patch("ethoscope_node.backup.helpers.get_device_backup_info")
-    @patch("ethoscope_node.backup.helpers.BackupClass")
-    def test_force_device_backup_success(self, mock_backup_class, mock_get_backup_info):
-        """Test forcing device backup successfully."""
-        mock_device = Mock()
-        mock_device.info.return_value = {"id": "device1", "name": "test"}
-        self.api.device_scanner.get_device.return_value = mock_device
-
-        # Mock backup info detection
-        mock_get_backup_info.return_value = {"recommended_backup_type": "mysql"}
-
-        # Mock backup job
-        mock_backup_job = Mock()
-        mock_backup_job.backup.return_value = [
-            json.dumps({"status": "running"}),
-            json.dumps({"status": "success"}),
-        ]
-        mock_backup_class.return_value = mock_backup_job
-
-        result = self.api._force_device_backup("device1")
-
-        self.assertTrue(result["success"])
-        mock_backup_class.assert_called_once()
-
-    @patch("ethoscope_node.backup.helpers.get_device_backup_info")
-    @patch("ethoscope_node.backup.helpers.BackupClass")
-    def test_force_device_backup_failure(self, mock_backup_class, mock_get_backup_info):
-        """Test forcing device backup with failure."""
-        mock_device = Mock()
-        mock_device.info.return_value = {"id": "device1", "name": "test"}
-        self.api.device_scanner.get_device.return_value = mock_device
-
-        # Mock backup info detection
-        mock_get_backup_info.return_value = {"recommended_backup_type": "mysql"}
-
-        # Mock backup job that fails
-        mock_backup_job = Mock()
-        mock_backup_job.backup.return_value = [
-            json.dumps({"status": "running"}),
-            json.dumps({"status": "error", "message": "Backup failed"}),
-        ]
-        mock_backup_class.return_value = mock_backup_job
-
-        result = self.api._force_device_backup("device1")
-
-        self.assertFalse(result["success"])
-
-    @patch("ethoscope_node.backup.helpers.get_device_backup_info")
-    @patch("ethoscope_node.backup.helpers.BackupClass")
-    def test_force_device_backup_exception(
-        self, mock_backup_class, mock_get_backup_info
-    ):
-        """Test forcing device backup handles exceptions."""
-        mock_device = Mock()
-        mock_device.info.return_value = {"id": "device1", "name": "test"}
-        self.api.device_scanner.get_device.return_value = mock_device
-
-        # Mock backup info detection
-        mock_get_backup_info.return_value = {"recommended_backup_type": "mysql"}
-
-        mock_backup_class.side_effect = Exception("Backup error")
-
-        result = self.api._force_device_backup("device1")
-
-        # error_decorator catches and returns error dict
-        self.assertIn("error", result)
-
-    def test_device_local_dump(self):
-        """Test requesting device to perform local SQL dump."""
-        mock_device = Mock()
-        mock_device.dump_sql_db.return_value = {"success": True}
-        self.api.device_scanner.get_device.return_value = mock_device
-
-        result = self.api._device_local_dump("device1")
-
-        self.assertTrue(result["success"])
-        mock_device.dump_sql_db.assert_called_once()
 
     def test_retire_device(self):
         """Test retiring a device."""

@@ -1,0 +1,296 @@
+<div class="node-files">
+    <h2>Files on the node</h2>
+
+    <ul class="nav nav-tabs mb-3">
+        <li class="nav-item" ng-repeat="root in ['results', 'videos', 'sensors']">
+            <a href="" class="nav-link" style="text-transform: capitalize"
+               ng-class="{active: fb.root == root}" ng-click="fbLoad(root)">{{root}}</a>
+        </li>
+    </ul>
+
+    <div ng-if="fb.loading" class="text-muted my-4">
+        <span class="fa fa-spinner fa-spin"></span> Reading {{fb.root}}&hellip;
+    </div>
+    <div ng-if="fb.error" class="alert alert-danger">{{fb.error}}</div>
+
+    <!-- Outcome of the last deletion -->
+    <div ng-if="fb.result" class="alert" ng-class="fb.result.error ? 'alert-danger' : 'alert-success'">
+        <button type="button" class="close" ng-click="fb.result = null" aria-label="Close">&times;</button>
+        <span ng-if="fb.result.error">{{fb.result.error}}</span>
+        <span ng-if="fb.result.pruned">
+            Deleted {{fb.result.pruned.length}} run(s), freeing {{nf.humanBytes(fb.result.freed_bytes)}}.
+            <span ng-if="fb.result.held.length">{{fb.result.held.length}} still arriving, kept.</span>
+            <span ng-if="fb.result.failed.length" class="text-danger">
+                {{fb.result.failed.length}} could not be deleted: {{fb.result.failed[0].error}}
+            </span>
+        </span>
+        <span ng-if="fb.result.removed">
+            Removed {{fb.result.removed.length}} file(s).
+            <span ng-if="fb.result.failed.length" class="text-danger">{{fb.result.failed.length}} refused.</span>
+        </span>
+    </div>
+
+    <div ng-if="!fb.loading && !fb.error">
+
+        <!-- Delete old data -->
+        <div class="card mb-3" ng-if="fb.data.deletable">
+            <div class="card-body">
+                <h5 class="card-title"><span class="fa fa-broom"></span> Delete old data</h5>
+                <form class="form-inline" ng-submit="nf.checkAge(fb)">
+                    <label class="mr-2" for="fbDays">Runs with no new data for more than</label>
+                    <input id="fbDays" type="number" min="1" step="1" required
+                           class="form-control form-control-sm mr-2" style="width: 6em"
+                           ng-model="fb.age.days" ng-change="fb.age.report = null">
+                    <span class="mr-3">days</span>
+                    <button type="submit" class="btn btn-sm btn-outline-primary"
+                            ng-disabled="fb.age.checking || !fb.age.days">
+                        <span class="fa" ng-class="fb.age.checking ? 'fa-spinner fa-spin' : 'fa-magnifying-glass'"></span>
+                        Check
+                    </button>
+                    <a href="" class="ml-3 small" ng-if="isAdmin && fb.age.days && fb.age.days != fb.data.default_days"
+                       ng-click="nf.saveDefault(fb)">Make {{fb.age.days}} days this node's default</a>
+                    <span class="ml-3 small text-muted" ng-if="fb.age.days == fb.data.default_days">This node's default</span>
+                </form>
+
+                <div ng-if="fb.age.report" class="mt-3">
+                    <div ng-if="fb.age.report.error" class="text-danger">{{fb.age.report.error}}</div>
+                    <div ng-if="!fb.age.report.error">
+                        <p class="mb-2" ng-if="fb.age.report.summary.runs">
+                            <strong>{{fb.age.report.summary.runs}} run(s), {{nf.humanBytes(fb.age.report.summary.bytes)}}</strong>
+                            would be deleted:
+                            <span ng-repeat="e in fb.age.report.summary.by_ethoscope"
+                                  class="badge badge-light border mr-1" title="Machine ID {{e.machine_id}}">{{e.name}}
+                                <span class="text-muted" ng-if="fb.sharedNames[e.name]">{{e.machine_id | limitTo: 6}}</span>
+                                &middot; {{e.runs}} &middot; {{nf.humanBytes(e.bytes)}}</span>
+                        </p>
+                        <p class="mb-2" ng-if="!fb.age.report.summary.runs && !fb.age.report.held.length">Nothing in {{fb.root}} is that old.</p>
+                        <p class="mb-2" ng-if="!fb.age.report.summary.runs && fb.age.report.held.length">Nothing can be deleted yet.</p>
+                        <p class="mb-2 small text-muted" ng-if="fb.age.report.held.length">
+                            {{fb.age.report.held.length}} old run(s) still being copied to the node will be kept.
+                        </p>
+                        <button class="btn btn-sm btn-danger" ng-if="isAdmin && fb.age.report.summary.runs"
+                                data-toggle="modal" data-target="#nodeFilesConfirm" ng-click="nf.askConfirm(fb, 'age')">
+                            <span class="fa fa-trash"></span> Delete {{fb.age.report.summary.runs}} run(s)
+                        </button>
+                    </div>
+                </div>
+
+                <p class="small text-muted mb-0 mt-3">
+                    Deleted data cannot be recovered. Copy anything you need elsewhere first.
+                </p>
+            </div>
+        </div>
+
+        <!-- Toolbar -->
+        <div class="d-flex flex-wrap align-items-center mb-2" ng-if="fb.data.runs.length">
+            <div class="btn-group btn-group-sm mr-3 mb-1" role="group" aria-label="Group by">
+                <button type="button" class="btn" ng-class="fb.groupBy == 'ethoscope' ? 'btn-primary' : 'btn-outline-primary'"
+                        ng-click="fb.groupBy = 'ethoscope'; nf.regroup(fb)">By ethoscope</button>
+                <button type="button" class="btn" ng-class="fb.groupBy == 'month' ? 'btn-primary' : 'btn-outline-primary'"
+                        ng-click="fb.groupBy = 'month'; nf.regroup(fb)">By month</button>
+            </div>
+            <input type="search" class="form-control form-control-sm mr-3 mb-1" style="max-width: 20em"
+                   placeholder="Filter by name, machine ID or date" ng-model="fb.search" ng-change="nf.regroup(fb)"
+                   ng-model-options="{debounce: 200}">
+            <div class="custom-control custom-checkbox mr-3 mb-1">
+                <input type="checkbox" class="custom-control-input" id="fbShowDeleted"
+                       ng-model="fb.showDeleted" ng-change="nf.regroup(fb)">
+                <label class="custom-control-label" for="fbShowDeleted">Show deleted runs</label>
+            </div>
+            <span class="ml-auto small text-muted mb-1">
+                {{fb.groups.length}} {{fb.groupBy == 'month' ? 'month(s)' : 'ethoscope(s)'}}
+            </span>
+        </div>
+
+        <!-- Selection -->
+        <div class="alert alert-warning d-flex flex-wrap align-items-center py-2" ng-if="isAdmin && nf.selectedRuns(fb).length">
+            <span>{{nf.selectedRuns(fb).length}} run(s) selected, {{nf.humanBytes(nf.selectedBytes(fb))}}</span>
+            <button class="btn btn-sm btn-danger ml-auto" data-toggle="modal" data-target="#nodeFilesConfirm"
+                    ng-click="nf.askConfirm(fb, 'selected')">
+                <span class="fa fa-trash"></span> Delete selected
+            </button>
+            <button class="btn btn-sm btn-outline-secondary ml-2" ng-click="nf.clearSelection(fb)">Clear</button>
+        </div>
+
+        <p ng-if="!fb.data.runs.length && fb.data.deletable" class="text-muted">No runs in {{fb.data.path}}.</p>
+        <p ng-if="fb.data.runs.length && !fb.groups.length" class="text-muted">Nothing matches.</p>
+
+        <!-- Runs, in collapsible sections -->
+        <div class="list-group mb-4" ng-if="fb.groups.length">
+            <div class="list-group-item p-0" ng-repeat="group in fb.groups track by group.key">
+                <div class="d-flex align-items-center px-3 py-2" style="cursor: pointer" ng-click="nf.toggleGroup(fb, group)">
+                    <input type="checkbox" class="mr-3" ng-if="isAdmin && fb.data.deletable"
+                           title="Select every run in this section"
+                           ng-checked="nf.groupAllSelected(fb, group)"
+                           ng-click="$event.stopPropagation(); nf.selectGroup(fb, group, !nf.groupAllSelected(fb, group))">
+                    <span class="fa fa-fw text-muted" ng-class="fb.open[group.key] ? 'fa-chevron-down' : 'fa-chevron-right'"></span>
+                    <strong class="ml-2" ng-if="fb.groupBy == 'month'">{{group.key}}</strong>
+                    <strong class="ml-2" ng-if="fb.groupBy != 'month'"
+                            title="{{group.machine_id ? 'Machine ID ' + group.machine_id : ''}}">{{group.name}}</strong>
+                    <span class="badge badge-info ml-2" ng-if="group.sections.length > 1"
+                          title="This name was used by more than one machine, for instance after re-burning the SD card">
+                        {{group.sections.length}} machine IDs
+                    </span>
+                    <span class="ml-3 small text-muted">
+                        {{group.runs.length}} run(s) &middot; {{nf.humanBytes(group.bytes)}}
+                        <span ng-if="group.newest">&middot; newest data {{nf.day(group.newest)}}</span>
+                        <span ng-if="group.deleted">&middot; {{group.deleted}} deleted</span>
+                    </span>
+                </div>
+
+                <div ng-if="fb.open[group.key]">
+                  <div ng-repeat="section in group.sections track by section.key">
+                    <div class="d-flex align-items-center py-2 border-top bg-light" style="cursor: pointer; padding-left: 2.5rem"
+                         ng-if="group.sections.length > 1" ng-click="nf.toggleGroup(fb, section)">
+                        <input type="checkbox" class="mr-3" ng-if="isAdmin && fb.data.deletable"
+                               title="Select every run of this machine"
+                               ng-checked="nf.groupAllSelected(fb, section)"
+                               ng-click="$event.stopPropagation(); nf.selectGroup(fb, section, !nf.groupAllSelected(fb, section))">
+                        <span class="fa fa-fw text-muted" ng-class="fb.open[section.key] ? 'fa-chevron-down' : 'fa-chevron-right'"></span>
+                        <code class="ml-2" title="Machine ID {{section.machine_id}}">{{section.machine_id}}</code>
+                        <span class="ml-3 small text-muted">
+                            {{section.runs.length}} run(s) &middot; {{nf.humanBytes(section.bytes)}}
+                            <span ng-if="section.newest">&middot; newest data {{nf.day(section.newest)}}</span>
+                            <span ng-if="section.deleted">&middot; {{section.deleted}} deleted</span>
+                        </span>
+                    </div>
+                    <div class="table-responsive" ng-if="group.sections.length == 1 || fb.open[section.key]">
+                    <table class="table table-sm mb-0">
+                        <thead class="thead-light">
+                            <tr>
+                                <th style="width: 2em" ng-if="isAdmin && fb.data.deletable"></th>
+                                <th>Started</th>
+                                <th ng-if="fb.groupBy == 'month'">Ethoscope</th>
+                                <th class="text-right" ng-if="fb.root == 'videos'">Chunks</th>
+                                <th class="text-right">Size</th>
+                                <th>Last data</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody ng-repeat="run in section.runs track by run.rel_dir">
+                            <tr ng-class="{'text-muted': nf.isDeleted(run)}">
+                                <td ng-if="isAdmin && fb.data.deletable">
+                                    <input type="checkbox" ng-model="fb.selected[run.rel_dir]" ng-disabled="nf.isDeleted(run)">
+                                </td>
+                                <td>
+                                    <a href="" ng-click="nf.toggleRun(fb, run)" title="{{run.rel_dir}}">
+                                        <span class="fa fa-fw" ng-class="fb.expanded[run.rel_dir] ? 'fa-caret-down' : 'fa-caret-right'"></span>
+                                        {{nf.runDate(run.date)}}
+                                    </a>
+                                </td>
+                                <td ng-if="fb.groupBy == 'month'">
+                                    {{run.name}}
+                                    <code class="small text-muted ml-1" ng-if="fb.sharedNames[run.name]"
+                                          title="Machine ID {{run.machine_id}}">{{run.machine_id | limitTo: 8}}&hellip;</code>
+                                </td>
+                                <td class="text-right" ng-if="fb.root == 'videos'">{{run.n_chunks}}</td>
+                                <td class="text-right">{{nf.humanBytes(run.size_bytes)}}</td>
+                                <td>{{nf.day(run.data_mtime)}}</td>
+                                <td>
+                                    <span ng-if="run.merged" class="badge badge-light border">merged</span>
+                                    <span ng-if="run.pruned_at" class="badge badge-secondary">
+                                        Deleted {{nf.day(run.pruned_at)}}
+                                    </span>
+                                </td>
+                            </tr>
+                            <tr ng-if="fb.expanded[run.rel_dir]" class="bg-light">
+                                <td ng-if="isAdmin && fb.data.deletable"></td>
+                                <td colspan="6">
+                                    <div ng-if="fb.runFiles[run.rel_dir].loading" class="small text-muted">
+                                        <span class="fa fa-spinner fa-spin"></span> Listing files&hellip;
+                                    </div>
+                                    <div ng-if="fb.runFiles[run.rel_dir].error" class="small text-danger">{{fb.runFiles[run.rel_dir].error}}</div>
+                                    <ul class="list-unstyled small mb-1" ng-if="fb.runFiles[run.rel_dir].files.length"
+                                        ng-init="rf = fb.runFiles[run.rel_dir]">
+                                        <li ng-repeat="file in rf.videos track by file.name">
+                                            <a href="/download{{file.path}}" target="_blank"><span class="fa fa-film"></span> {{file.name}}</a>
+                                            <span class="text-muted">&middot; {{nf.humanBytes(file.size)}}</span>
+                                        </li>
+                                        <li ng-if="rf.mergedChunks.length">
+                                            <a href="" ng-click="fb.chunksOpen[run.rel_dir] = !fb.chunksOpen[run.rel_dir]">
+                                                <span class="fa fa-fw" ng-class="fb.chunksOpen[run.rel_dir] ? 'fa-caret-down' : 'fa-caret-right'"></span>
+                                                {{rf.mergedChunks.length}} chunks, already merged
+                                            </a>
+                                            <span class="text-muted">&middot; {{nf.humanBytes(rf.mergedBytes)}}</span>
+                                            <ul class="list-unstyled ml-4" ng-if="fb.chunksOpen[run.rel_dir]">
+                                                <li ng-repeat="file in rf.mergedChunks track by file.name">
+                                                    <a href="/download{{file.path}}" target="_blank"><span class="fa fa-download"></span> {{file.name}}</a>
+                                                    <span class="text-muted">&middot; {{nf.humanBytes(file.size)}}</span>
+                                                </li>
+                                            </ul>
+                                        </li>
+                                        <li ng-repeat="file in rf.rest track by file.name">
+                                            <a href="/download{{file.path}}" target="_blank"><span class="fa fa-download"></span> {{file.name}}</a>
+                                            <span class="text-muted">&middot; {{nf.humanBytes(file.size)}}</span>
+                                        </li>
+                                        <li ng-repeat="file in rf.partials track by file.name" class="text-muted">
+                                            <span class="fa fa-triangle-exclamation"></span> {{file.name}}
+                                            &middot; {{nf.humanBytes(file.size)}} &middot; <em>incomplete copy</em>
+                                        </li>
+                                    </ul>
+                                    <div ng-if="fb.runFiles[run.rel_dir].record" class="small text-muted">
+                                        Deleted from the node on {{fb.runFiles[run.rel_dir].record.pruned_at.slice(0, 10)}}.
+                                    </div>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    </div>
+                  </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Loose files (sensor logs, archives, indexes) -->
+        <div ng-if="fb.data.other.length" class="mb-4">
+            <h5>{{fb.data.runs.length ? 'Other files' : 'Files'}}</h5>
+            <table class="table table-sm">
+                <thead class="thead-light">
+                    <tr>
+                        <th style="width: 2em" ng-if="isAdmin"></th>
+                        <th>Name</th>
+                        <th class="text-right">Size</th>
+                        <th>Modified</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr ng-repeat="file in fb.data.other | orderBy: 'name' track by file.path">
+                        <td ng-if="isAdmin"><input type="checkbox" ng-model="fb.otherSelected[file.path]"></td>
+                        <td><a href="/download{{file.path}}" target="_blank">{{file.name}}</a></td>
+                        <td class="text-right">{{nf.humanBytes(file.size)}}</td>
+                        <td>{{nf.day(file.mtime)}}</td>
+                    </tr>
+                </tbody>
+            </table>
+            <button class="btn btn-sm btn-outline-danger" ng-if="isAdmin && nf.selectedOther(fb).length"
+                    ng-click="fbRemoveOther()">
+                <span class="fa fa-trash"></span> Delete {{nf.selectedOther(fb).length}} file(s)
+            </button>
+        </div>
+    </div>
+
+    <!-- Confirmation -->
+    <div class="modal fade" id="nodeFilesConfirm" tabindex="-1" role="dialog" aria-labelledby="nodeFilesConfirmLabel" aria-hidden="true">
+        <div class="modal-dialog" role="document">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="nodeFilesConfirmLabel"><span class="fa fa-trash"></span> Delete from the node</h5>
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+                </div>
+                <div class="modal-body" ng-if="fb.confirm">
+                    <p>
+                        Delete <strong>{{fb.confirm.runs}} run(s), {{nf.humanBytes(fb.confirm.bytes)}}</strong>
+                        ({{fb.confirm.what}}) from the node's {{fb.root}}?
+                    </p>
+                    <p class="small text-muted mb-0">Deleted data cannot be recovered.</p>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-dismiss="modal">Cancel</button>
+                    <button type="button" class="btn btn-danger" data-dismiss="modal" ng-click="fbConfirmDelete()">
+                        Delete
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>

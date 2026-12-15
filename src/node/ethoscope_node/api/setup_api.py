@@ -10,6 +10,16 @@ from pathlib import Path
 
 import bottle
 
+from ethoscope_node.incubators.hierarchy import (
+    ROOM,
+    children_of,
+    validate_parent,
+)
+from ethoscope_node.utils.configuration import (
+    PIN_REQUIRED_MESSAGE,
+    check_new_pin,
+    is_auth_enabled,
+)
 from ethoscope_node.utils.etho_db import ExperimentalDB
 
 from .base import BaseAPI, error_decorator
@@ -30,6 +40,10 @@ _LOCKED_INCUBATOR_FIELDS = frozenset(
         "lights_off",
         "light_period_minutes",
         "light_cycle_anchor",
+        "fade_in_seconds",
+        "fade_out_seconds",
+        "max_light",
+        "crepuscular",
     }
 )
 
@@ -55,6 +69,8 @@ class SetupAPI(BaseAPI):
             return self._get_current_config()
         elif action == "existing-users":
             return self._get_existing_users()
+        elif action == "virtual-sensor":
+            return self._get_virtual_sensor()
         else:
             bottle.abort(404, f"Setup action '{action}' not found")
 
@@ -107,6 +123,15 @@ class SetupAPI(BaseAPI):
         """Get current setup status and progress."""
         return self.config.get_setup_status()
 
+    def _auth_enabled(self) -> bool:
+        """
+        Tell whether authentication is currently turned on.
+
+        Returns:
+            bool: True if authentication is on.
+        """
+        return is_auth_enabled(self.config._settings)
+
     def _get_system_info(self):
         """Get system information for setup validation."""
         import socket
@@ -121,13 +146,14 @@ class SetupAPI(BaseAPI):
             hostname = "unknown"
             fqdn = "unknown"
 
-        # Get CLI-provided directories (or defaults)
-        cli_data_dir = getattr(self.server, "ethoscope_data_dir", None)
-        cli_config_dir = getattr(self.server, "config_dir", None)
+        # Get the server's resolved directories, falling back to the same
+        # resolution logic used at startup (explicit -> env -> {data}/config).
+        from ethoscope_node.utils.paths import resolve_config_dir, resolve_data_dir
 
-        # Use CLI values or fall back to defaults
-        data_dir = cli_data_dir if cli_data_dir else "/ethoscope_data"
-        config_dir = cli_config_dir if cli_config_dir else "/etc/ethoscope"
+        data_dir = resolve_data_dir(getattr(self.server, "ethoscope_data_dir", None))
+        config_dir = resolve_config_dir(
+            explicit=getattr(self.server, "config_dir", None), data_dir=data_dir
+        )
 
         # Get disk usage for important paths
         disk_info = {}
@@ -276,12 +302,62 @@ class SetupAPI(BaseAPI):
             self.config._settings["folders"] = current_folders
             self.config.save()
 
-        # Mark step as completed
+        # Mark step as completed (writes the current config file at the OLD path,
+        # so migration below moves the up-to-date file).
         self.config.mark_setup_step_completed("basic_info")
+
+        # Handle config-directory selection. The config dir is a bootstrap path
+        # (resolved before the config file is read), so it cannot be stored in the
+        # config file itself: instead we persist it to the bootstrap env file and
+        # migrate existing config content. It only takes effect on the next restart
+        # because the running server already holds its config/db open.
+        restart_required = False
+        requested_config_dir = (data.get("config_dir") or "").strip()
+        if requested_config_dir:
+            from ethoscope_node.utils.paths import (
+                migrate_config_dir,
+                resolve_config_dir,
+                resolve_data_dir,
+                write_bootstrap_env,
+            )
+
+            data_dir = (data.get("data_dir") or "").strip() or None
+            current_config_dir = resolve_config_dir(
+                explicit=getattr(self.server, "config_dir", None), data_dir=data_dir
+            )
+            resolved_data_dir = resolve_data_dir(
+                data_dir or getattr(self.server, "ethoscope_data_dir", None)
+            )
+            try:
+                os.makedirs(requested_config_dir, exist_ok=True)
+                if os.path.abspath(requested_config_dir) != os.path.abspath(
+                    current_config_dir
+                ):
+                    moved = migrate_config_dir(current_config_dir, requested_config_dir)
+                    self.logger.info(
+                        f"Migrated config to {requested_config_dir} (moved: {moved})"
+                    )
+                    restart_required = True
+                # Persist the choice so every service picks it up on next start.
+                write_bootstrap_env(resolved_data_dir, requested_config_dir)
+            except OSError as e:
+                self.logger.error(f"Failed to set config directory: {e}")
+                return {
+                    "result": "error",
+                    "message": f"Could not set config directory {requested_config_dir}: {e}",
+                }
+
+        message = "Basic configuration updated successfully"
+        if restart_required:
+            message += (
+                ". Config files were moved to the new location; "
+                "restart the node service for the change to take effect."
+            )
 
         return {
             "result": "success",
-            "message": "Basic configuration updated successfully",
+            "message": message,
+            "restart_required": restart_required,
         }
 
     def _setup_admin_user(self):
@@ -296,7 +372,7 @@ class SetupAPI(BaseAPI):
                 "username": data.get("username", "").strip(),
                 "fullname": data.get("fullname", "").strip(),
                 "email": data.get("email", "").strip(),
-                "pin": data.get("pin", "").strip(),
+                "pin": (data.get("pin") or "").strip(),
                 "telephone": data.get("telephone", "").strip(),
                 "labname": data.get("labname", "").strip(),
                 "active": 1,
@@ -308,6 +384,13 @@ class SetupAPI(BaseAPI):
                 return {"result": "error", "message": "Username is required"}
             if not user_data["email"]:
                 return {"result": "error", "message": "Email is required"}
+            # The PIN is only needed while authentication is on: it is then the
+            # only credential the login screen accepts, and an admin without one
+            # would be locked out (issue #221). Turning authentication on later
+            # asks for it (see _setup_tunnel).
+            pin_error = check_new_pin(user_data["pin"], self._auth_enabled())
+            if pin_error:
+                return {"result": "error", "message": pin_error}
 
             # Check if user already exists
             existing_user = db.getUserByName(user_data["username"])
@@ -315,6 +398,9 @@ class SetupAPI(BaseAPI):
             if existing_user:
                 # Update existing user
                 updates_data = {k: v for k, v in user_data.items() if k != "username"}
+                if not user_data["pin"]:
+                    # A blank PIN keeps the one already stored.
+                    updates_data.pop("pin")
                 self.logger.info(
                     f"Updating user {user_data['username']} with data: {updates_data}"
                 )
@@ -371,7 +457,7 @@ class SetupAPI(BaseAPI):
                 "username": data.get("username", "").strip(),
                 "fullname": data.get("fullname", "").strip(),
                 "email": data.get("email", "").strip(),
-                "pin": data.get("pin", "").strip(),
+                "pin": (data.get("pin") or "").strip(),
                 "telephone": data.get("telephone", "").strip(),
                 "labname": data.get("labname", "").strip(),
                 "active": 1,
@@ -383,6 +469,9 @@ class SetupAPI(BaseAPI):
                 return {"result": "error", "message": "Username is required"}
             if not user_data["email"]:
                 return {"result": "error", "message": "Email is required"}
+            pin_error = check_new_pin(user_data["pin"], self._auth_enabled())
+            if pin_error:
+                return {"result": "error", "message": pin_error}
 
             # Add user
             result = db.addUser(**user_data)
@@ -427,7 +516,13 @@ class SetupAPI(BaseAPI):
             if "email" in data:
                 update_data["email"] = data["email"].strip()
             if "pin" in data:
-                update_data["pin"] = data["pin"].strip()
+                pin = (data["pin"] or "").strip()
+                if pin:
+                    update_data["pin"] = pin
+                elif self._auth_enabled():
+                    # Clearing the PIN would stop this user logging in.
+                    return {"result": "error", "message": PIN_REQUIRED_MESSAGE}
+                # Otherwise a blank PIN keeps the one already stored.
             if "telephone" in data:
                 update_data["telephone"] = data["telephone"].strip()
             if "labname" in data:
@@ -506,14 +601,53 @@ class SetupAPI(BaseAPI):
         }
 
     @staticmethod
-    def _normalise_period_and_anchor(period_minutes, anchor):
-        """
-        Apply coherence rules between period and anchor.
+    def _reparent_children(db, parent_name, new_parent):
+        """Move every virtual box currently inside ``parent_name``.
 
-        - period 1440 (24h) implies anchor=None (legacy wall-clock midnight).
-        - period != 1440 with no anchor → stamp anchor=now (so all devices in
-          this incubator share the same ZT0 from this moment on).
-        - any other combination passes through unchanged.
+        Args:
+            db (ExperimentalDB): Open database handle.
+            parent_name (str): The incubator the boxes are parented to.
+            new_parent (str): Where they go — another incubator's name, or
+                the 'Room' sentinel when the parent is gone.
+
+        Returns:
+            list: Names of the boxes that were moved.
+        """
+        records = db.getAllIncubators(active_only=False, asdict=True) or {}
+        moved = []
+        for child in children_of(records, parent_name):
+            if db.updateIncubator(name=child, parent=new_parent) >= 0:
+                moved.append(child)
+        return moved
+
+    @staticmethod
+    def _hhmm_to_minutes(value):
+        """Minutes into the day for an ``HH:MM`` string, or None."""
+        try:
+            hours, minutes = str(value).strip().split(":")[:2]
+            total = int(hours) * 60 + int(minutes)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return total if 0 <= total < 1440 else None
+
+    @classmethod
+    def _normalise_light_cycle(cls, period_minutes, anchor, lights_on, lights_off):
+        """
+        Apply coherence rules between the period, the anchor and the times.
+
+        Returns ``(period, anchor, lights_on, lights_off)``.
+
+        - period 1440 (24h) implies anchor=None: lights on/off are clock times.
+        - period != 1440 with an anchor passes through. The times are offsets
+          from that anchor and the caller has chosen them.
+        - period != 1440 with no anchor: the times are still the clock times
+          of a 24 h day, so the cycle is made to start there. The anchor is
+          today's lights-on (UTC, the zone the ethoscopes keep) and the times
+          become offsets: 00:00, and the length of the light phase. ZT0 is
+          then the first lights-on, and the new cycle carries on from the 24 h
+          one the animals were on. It used to be stamped with the moment of
+          saving, which put the first lights-on ``lights_on`` hours after
+          whenever someone pressed the button.
         """
         try:
             period = int(period_minutes) if period_minutes is not None else 1440
@@ -523,14 +657,28 @@ class SetupAPI(BaseAPI):
             period = 1440
 
         if period == 1440:
-            return period, None
+            return period, None, lights_on, lights_off
 
-        if anchor is None:
-            return period, time.time()
-        try:
-            return period, float(anchor)
-        except (TypeError, ValueError):
-            return period, time.time()
+        if anchor is not None:
+            try:
+                return period, float(anchor), lights_on, lights_off
+            except (TypeError, ValueError):
+                pass
+
+        now = time.time()
+        on = cls._hhmm_to_minutes(lights_on)
+        off = cls._hhmm_to_minutes(lights_off)
+        if on is None or off is None:
+            # No light regime to carry on from (constant darkness).
+            return period, now, lights_on, lights_off
+        light = (off - on) % 1440
+        midnight = now - now % 86400
+        return (
+            period,
+            midnight + on * 60,
+            "00:00",
+            f"{light // 60:02d}:{light % 60:02d}",
+        )
 
     def _setup_add_incubator(self):
         """Add incubator."""
@@ -539,9 +687,11 @@ class SetupAPI(BaseAPI):
         try:
             db = ExperimentalDB()
 
-            period, anchor = self._normalise_period_and_anchor(
+            period, anchor, lights_on, lights_off = self._normalise_light_cycle(
                 data.get("light_period_minutes"),
                 data.get("light_cycle_anchor"),
+                data.get("lights_on", "").strip(),
+                data.get("lights_off", "").strip(),
             )
 
             incubator_data = {
@@ -550,25 +700,91 @@ class SetupAPI(BaseAPI):
                 "owner": data.get("owner", "").strip(),
                 "description": data.get("description", "").strip(),
                 "active": 1,
-                "lights_on": data.get("lights_on", "").strip(),
-                "lights_off": data.get("lights_off", "").strip(),
+                "lights_on": lights_on,
+                "lights_off": lights_off,
                 "light_period_minutes": period,
                 "light_cycle_anchor": anchor,
             }
+            # Phase-2/3 fade fields — optional. Defaults match the firmware.
+            for fade_key in (
+                "fade_in_seconds",
+                "fade_out_seconds",
+                "max_light",
+                "crepuscular",
+            ):
+                if fade_key in data:
+                    incubator_data[fade_key] = (
+                        int(bool(data[fade_key]))
+                        if fade_key == "crepuscular"
+                        else int(data[fade_key])
+                    )
+            bound_hostname = ""
+            if data.get("hostname") is not None:
+                hostname = str(data.get("hostname")).strip()
+                if hostname:
+                    incubator_data["hostname"] = hostname
+                    bound_hostname = hostname
+
+            # Category: binding a physical unit makes it 'smart'; otherwise honour
+            # the requested category ('normal' default, or 'virtual' shoe-box).
+            requested_type = str(data.get("type", "")).strip().lower()
+            if bound_hostname:
+                incubator_data["type"] = "smart"
+            elif requested_type in ("normal", "smart", "virtual"):
+                incubator_data["type"] = requested_type
+
+            # Temperature setpoint — smart units only.
+            if incubator_data.get("type") == "smart" and data.get("set_temp") not in (
+                None,
+                "",
+            ):
+                incubator_data["set_temp"] = float(data["set_temp"])
 
             if not incubator_data["name"]:
                 return {"result": "error", "message": "Incubator name is required"}
 
+            # Parent: a virtual "shoe box" sits inside a physical incubator, or
+            # in the Room when it stands on its own. Anything else has none.
+            parent, parent_error = validate_parent(
+                data.get("parent"),
+                incubator_type=incubator_data.get("type"),
+                self_name=incubator_data["name"],
+                lookup=lambda n: db.getIncubatorByName(n, asdict=True),
+            )
+            if parent_error:
+                return {"result": "error", "message": parent_error}
+            incubator_data["parent"] = parent
+
             result = db.addIncubator(**incubator_data)
 
             if result > 0:
+                self._auto_push_schedule(incubator_data["name"])
+                # Adopting a discovered unit (hostname set): mirror the incubator
+                # name onto its sensor identity so the sensor groups under it.
+                if incubator_data.get("hostname"):
+                    self._auto_push_identity(incubator_data["name"])
                 return {
                     "result": "success",
                     "message": f'Incubator {incubator_data["name"]} created successfully',
                     "incubator_id": result,
                 }
             else:
-                return {"result": "error", "message": "Failed to create incubator"}
+                # Reason: addIncubator() collapses "name taken" and "the INSERT
+                # failed" into a single -1, which reached the user as a bare
+                # "Failed to create incubator" with the actual cause buried in
+                # the node log. Re-query only on the failure path (never on the
+                # happy path) to tell the two apart and say which one it was.
+                if db.getIncubatorByName(incubator_data["name"]):
+                    return {
+                        "result": "error",
+                        "message": f'An incubator named "{incubator_data["name"]}" '
+                        "already exists",
+                    }
+                return {
+                    "result": "error",
+                    "message": "Failed to create incubator: the database rejected "
+                    "the insert. See the node log for the SQLite error.",
+                }
 
         except Exception as e:
             self.logger.error(f"Error creating incubator: {e}")
@@ -608,11 +824,49 @@ class SetupAPI(BaseAPI):
                 update_data["lights_off"] = data["lights_off"].strip()
             if "active" in data:
                 update_data["active"] = int(data["active"])
+            if "type" in data:
+                requested_type = str(data["type"]).strip().lower()
+                if requested_type in ("normal", "smart", "virtual"):
+                    update_data["type"] = requested_type
+            # Temperature setpoint — empty/None clears it (NULL), a value sets it.
+            if "set_temp" in data:
+                update_data["set_temp"] = (
+                    None if data["set_temp"] in (None, "") else float(data["set_temp"])
+                )
+            # Phase-2/3 fade timing / max brightness / crepuscular toggle —
+            # pushed to firmware on save.
+            for fade_key in (
+                "fade_in_seconds",
+                "fade_out_seconds",
+                "max_light",
+                "crepuscular",
+            ):
+                if fade_key in data:
+                    update_data[fade_key] = (
+                        int(bool(data[fade_key]))
+                        if fade_key == "crepuscular"
+                        else int(data[fade_key])
+                    )
+
+            current = db.getIncubatorByName(original_name, asdict=True) or {}
+
+            # Parent: resolved against the category the record will *have*
+            # after this patch, so a box promoted to 'normal' loses its parent
+            # and one demoted to 'virtual' gains one (the Room by default).
+            parent, parent_error = validate_parent(
+                data.get("parent", current.get("parent")),
+                incubator_type=update_data.get("type", current.get("type")),
+                self_name=new_name or original_name,
+                lookup=lambda n: db.getIncubatorByName(n, asdict=True),
+            )
+            if parent_error:
+                return {"result": "error", "message": parent_error}
+            if parent != (current.get("parent") or ""):
+                update_data["parent"] = parent
 
             # Period / anchor: merge with current row, then normalise so the
             # period↔anchor invariant holds regardless of which field the user
             # touched.
-            current = db.getIncubatorByName(original_name, asdict=True) or {}
             period_supplied = "light_period_minutes" in data
             anchor_supplied = "light_cycle_anchor" in data
             if period_supplied or anchor_supplied:
@@ -626,24 +880,63 @@ class SetupAPI(BaseAPI):
                     if anchor_supplied
                     else current.get("light_cycle_anchor")
                 )
-                period, anchor = self._normalise_period_and_anchor(period_in, anchor_in)
+                period, anchor, lights_on, lights_off = self._normalise_light_cycle(
+                    period_in,
+                    anchor_in,
+                    update_data.get("lights_on", current.get("lights_on")),
+                    update_data.get("lights_off", current.get("lights_off")),
+                )
+                # The times change only when the server has just turned clock
+                # times into offsets from an anchor it chose.
+                if lights_on != update_data.get("lights_on", current.get("lights_on")):
+                    update_data["lights_on"] = lights_on
+                if lights_off != update_data.get(
+                    "lights_off", current.get("lights_off")
+                ):
+                    update_data["lights_off"] = lights_off
                 # Only emit fields that actually change to keep update minimal.
                 if period != current.get("light_period_minutes", 1440):
                     update_data["light_period_minutes"] = period
                 if anchor != current.get("light_cycle_anchor"):
                     update_data["light_cycle_anchor"] = anchor
 
-            # Busy guard: if any locked field is in the patch and devices are
-            # running, reject the whole update.
-            touched_locked = _LOCKED_INCUBATOR_FIELDS & set(update_data.keys())
-            if touched_locked:
+            # Busy guard: reject only when a locked field's value actually
+            # *changes* while a device is running. The frontend resends every
+            # field on each save, so checking mere presence would block harmless
+            # edits (owner, description, category) on a recording incubator.
+            changed_locked = {
+                field
+                for field in _LOCKED_INCUBATOR_FIELDS & set(update_data.keys())
+                if str(update_data[field]) != str(current.get(field))
+            }
+            if changed_locked:
                 busy = self._devices_running_in_incubator(original_name)
                 if busy:
                     return self._busy_error(busy)
 
-            result = db.updateIncubator(name=original_name, **update_data)
+            # Look up the row by id so a rename (new name inside update_data) does
+            # not collide with the `name` lookup keyword. Fall back to the name
+            # lookup when the id is unavailable (no rename in that case).
+            incubator_id = current.get("id")
+            if incubator_id is not None:
+                result = db.updateIncubator(incubator_id=incubator_id, **update_data)
+            else:
+                result = db.updateIncubator(name=original_name, **update_data)
 
             if result >= 0:
+                final_name = new_name or original_name
+                # A renamed incubator takes its boxes with it, and one that has
+                # just become virtual can no longer host any — those go back to
+                # the Room rather than pointing at a box.
+                if new_name and new_name != original_name:
+                    self._reparent_children(db, original_name, final_name)
+                if update_data.get("type", current.get("type")) == "virtual":
+                    self._reparent_children(db, final_name, ROOM)
+                self._auto_push_schedule(final_name)
+                # On rename, mirror the new name onto the bound unit's sensor
+                # identity so the associated sensor follows the incubator.
+                if new_name and new_name != original_name:
+                    self._auto_push_identity(final_name)
                 return {
                     "result": "success",
                     "message": "Incubator updated successfully",
@@ -673,9 +966,18 @@ class SetupAPI(BaseAPI):
             result = db.deleteIncubator(name=name)
 
             if result >= 0:
+                # The boxes that sat inside it still exist — they are simply in
+                # the room now. Leaving a dangling parent name would lose them.
+                orphaned = self._reparent_children(db, name, ROOM)
+                message = f"Incubator {name} deleted successfully"
+                if orphaned:
+                    message += (
+                        f" — {len(orphaned)} virtual incubator(s) moved to the "
+                        f"{ROOM}: {', '.join(orphaned)}"
+                    )
                 return {
                     "result": "success",
-                    "message": f"Incubator {name} deleted successfully",
+                    "message": message,
                 }
             else:
                 return {"result": "error", "message": "Failed to delete incubator"}
@@ -703,6 +1005,7 @@ class SetupAPI(BaseAPI):
             now_ts = time.time()
             result = db.updateIncubator(name=name, light_cycle_anchor=now_ts)
             if result >= 0:
+                self._auto_push_schedule(name)
                 return {
                     "result": "success",
                     "message": f"Cycle anchor reset for {name}",
@@ -713,6 +1016,41 @@ class SetupAPI(BaseAPI):
         except Exception as e:
             self.logger.error(f"Error resetting cycle anchor: {e}")
             return {"result": "error", "message": str(e)}
+
+    def _auto_push_schedule(self, name: str) -> bool:
+        """Best-effort schedule push after a DB write.
+
+        Looks up the ``IncubatorAPI`` instance via the server's API registry;
+        if the bridge isn't initialised yet (very early in startup) or the
+        unit is offline, returns ``False`` silently and the reconciler will
+        catch up on its next tick. Never raises.
+        """
+        try:
+            for api in getattr(self.server, "api_modules", []):
+                if api.__class__.__name__ == "IncubatorAPI" and hasattr(
+                    api, "push_schedule_to_unit"
+                ):
+                    return bool(api.push_schedule_to_unit(name))
+        except Exception as e:
+            self.logger.warning("Auto-push for incubator '%s' raised: %s", name, e)
+        return False
+
+    def _auto_push_identity(self, name: str) -> bool:
+        """Best-effort push of the incubator name onto its unit's sensor identity.
+
+        Called after a rename/adopt so the bound smart unit's sensor name and
+        location follow the new incubator name. Silently no-ops when unbound,
+        offline, or the bridge isn't ready. Never raises.
+        """
+        try:
+            for api in getattr(self.server, "api_modules", []):
+                if api.__class__.__name__ == "IncubatorAPI" and hasattr(
+                    api, "push_identity_to_unit"
+                ):
+                    return bool(api.push_identity_to_unit(name))
+        except Exception as e:
+            self.logger.warning("Identity push for incubator '%s' raised: %s", name, e)
+        return False
 
     def _setup_add_sensor(self):
         """Add a new sensor to configuration."""
@@ -981,9 +1319,19 @@ class SetupAPI(BaseAPI):
                         "message": "Authentication must be enabled when remote access is active for security reasons",
                     }
 
-            # Update configuration using the existing methods
-            self.config.update_tunnel_config(tunnel_config)
+            # Turning authentication on needs an administrator who can log in.
+            # The wizard sends that administrator's PIN with this step, so it is
+            # stored first; update_authentication_config() then refuses if no
+            # active administrator has a PIN. Authentication is written before
+            # the tunnel so that a refusal never leaves a tunnel open without it.
+            admin_pin = (data.get("admin_pin") or "").strip()
+            if auth_config["enabled"] and admin_pin:
+                pin_error = self._set_admin_pin(data.get("admin_username"), admin_pin)
+                if pin_error:
+                    return {"result": "error", "message": pin_error}
+
             self.config.update_authentication_config(auth_config)
+            self.config.update_tunnel_config(tunnel_config)
 
             # Update the tunnel environment file if server is available
             if hasattr(self, "server") and self.server:
@@ -1000,6 +1348,38 @@ class SetupAPI(BaseAPI):
         except Exception as e:
             self.logger.error(f"Error updating tunnel settings: {e}")
             return {"result": "error", "message": str(e)}
+
+    def _set_admin_pin(self, username: str | None, pin: str) -> str | None:
+        """
+        Store the PIN of the administrator who will log in once authentication is on.
+
+        Args:
+            username (str | None): The administrator named in the wizard. When
+                empty, the only active administrator is used.
+            pin (str): The PIN to store, already stripped.
+
+        Returns:
+            str | None: Why the PIN was not stored, or None on success.
+        """
+        pin_error = check_new_pin(pin, auth_enabled=True)
+        if pin_error:
+            return pin_error
+
+        db = ExperimentalDB()
+        admins = db.getAllUsers(active_only=True, admin_only=True, asdict=True)
+        username = (username or "").strip()
+        if not username:
+            if len(admins) != 1:
+                return "Name the administrator this PIN is for."
+            username = next(iter(admins))
+        if username not in admins:
+            return f"{username} is not an active administrator."
+
+        hashed_pin = db.hash_pin(pin)
+        if not hashed_pin or db.updateUser(username=username, pin=hashed_pin) < 0:
+            return f"Could not store the PIN for {username}."
+        self.logger.info(f"PIN set for administrator {username}")
+        return None
 
     def _test_notifications(self):
         """Test notification configuration."""
@@ -1194,15 +1574,21 @@ Ethoscope Node Setup Wizard
         except Exception as e:
             return {"result": "error", "message": f"Slack test failed: {str(e)}"}
 
+    def _get_virtual_sensor(self):
+        """Return the stored virtual sensor configuration."""
+        return self.config.content.get("virtual_sensor", {})
+
     def _setup_virtual_sensor(self):
-        """Configure virtual sensor settings."""
+        """Configure virtual sensor settings and apply the service state."""
         try:
             data = bottle.request.json
             if not data:
                 return {"result": "error", "message": "No data provided"}
 
+            enabled = bool(data.get("enabled", False))
+
             # Validate required fields if enabled
-            if data.get("enabled", False):
+            if enabled:
                 required_fields = ["sensor_name", "location"]
                 for field in required_fields:
                     if not data.get(field):
@@ -1212,13 +1598,13 @@ Ethoscope Node Setup Wizard
                         }
 
             # Update virtual sensor configuration
-            config_data = self.config.config
+            config_data = self.config.content
             if "virtual_sensor" not in config_data:
                 config_data["virtual_sensor"] = {}
 
             config_data["virtual_sensor"].update(
                 {
-                    "enabled": data.get("enabled", False),
+                    "enabled": enabled,
                     "sensor_name": data.get("sensor_name", "virtual-sensor"),
                     "location": data.get("location", "Lab"),
                     "weather_location": data.get("weather_location", ""),
@@ -1227,18 +1613,66 @@ Ethoscope Node Setup Wizard
             )
 
             # Save configuration
-            self.config.save_config()
+            self.config.save()
 
-            return {
+            # Apply the service state so changes take effect immediately. A
+            # restart failure is non-fatal: the config is already persisted.
+            service_warning = self._apply_virtual_sensor_service(enabled)
+
+            result = {
                 "result": "success",
                 "message": "Virtual sensor configured successfully",
             }
+            if service_warning:
+                result["warning"] = service_warning
+            return result
 
         except Exception as e:
             return {
                 "result": "error",
                 "message": f"Failed to configure virtual sensor: {str(e)}",
             }
+
+    def _apply_virtual_sensor_service(self, enabled):
+        """Enable+restart or stop+disable the virtual sensor systemd service.
+
+        Args:
+            enabled (bool): Whether the virtual sensor should be running.
+
+        Returns:
+            str: A warning message if applying the state failed, else "".
+        """
+        service = "ethoscope_sensor_virtual.service"
+
+        # In docker deployments the service is managed by docker-compose, not
+        # systemd, so there is nothing to do here.
+        if getattr(self.server, "is_dockerized", False):
+            self.logger.info(
+                "Skipping systemctl for virtual sensor (dockerized deployment)"
+            )
+            return ""
+
+        if enabled:
+            cmds = [
+                f"/usr/bin/systemctl enable {service}",
+                f"/usr/bin/systemctl restart {service}",
+            ]
+            self.logger.info(f"Enabling and restarting {service}")
+        else:
+            cmds = [f"/usr/bin/systemctl disable --now {service}"]
+            self.logger.info(f"Stopping and disabling {service}")
+
+        try:
+            for cmd in cmds:
+                with os.popen(cmd) as po:
+                    output = po.read()
+                    if output.strip():
+                        self.logger.info(f"{cmd}: {output.strip()}")
+            return ""
+        except Exception as e:
+            warning = f"Configuration saved but could not apply service state: {e}"
+            self.logger.warning(warning)
+            return warning
 
     def _test_weather_api(self):
         """Test weather API connection."""
@@ -1327,6 +1761,27 @@ Ethoscope Node Setup Wizard
     def _complete_setup(self):
         """Complete the setup process."""
         try:
+            # If the wizard turned auth on but no admin with a PIN exists, finishing
+            # would lock the operator out of their own node (issue #221 — Analía
+            # skipped the admin step, the wizard happily flipped setup.completed
+            # and authentication.enabled, and the login screen then had nothing
+            # to accept). Refuse and point them back to the admin step.
+            if self._auth_enabled():
+                try:
+                    has_usable_admin = ExperimentalDB().has_admin_with_pin()
+                except Exception:
+                    # Couldn't reach the DB — safer to block than to lock out.
+                    has_usable_admin = False
+                if not has_usable_admin:
+                    return {
+                        "result": "error",
+                        "message": (
+                            "Authentication is enabled but no admin user has a PIN "
+                            "set. Go back to the Admin User step and finish setting "
+                            "one up — otherwise no-one will be able to log in."
+                        ),
+                    }
+
             # Mark setup as completed
             self.config.complete_setup()
 

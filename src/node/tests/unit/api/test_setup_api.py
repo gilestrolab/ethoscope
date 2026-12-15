@@ -320,6 +320,64 @@ class TestSetupAPI(unittest.TestCase):
         self.assertEqual(result["result"], "error")
         self.assertIn("Could not create folder", result["message"])
 
+    @patch("ethoscope_node.utils.paths.write_bootstrap_env")
+    @patch("ethoscope_node.utils.paths.migrate_config_dir")
+    @patch("bottle.request")
+    def test_setup_basic_info_config_dir_unchanged_persists_no_restart(
+        self, mock_request, mock_migrate, mock_write_env
+    ):
+        """Selecting the current config dir persists it but needs no restart/migration."""
+        config_dir = f"{self.temp_dir.name}/config"
+        self.mock_server.config_dir = config_dir
+        self.mock_server.ethoscope_data_dir = self.temp_dir.name
+        mock_request.json = {"config_dir": config_dir, "data_dir": self.temp_dir.name}
+
+        result = self.api._setup_basic_info()
+
+        self.assertEqual(result["result"], "success")
+        self.assertFalse(result["restart_required"])
+        mock_migrate.assert_not_called()
+        mock_write_env.assert_called_once()
+
+    @patch("ethoscope_node.utils.paths.write_bootstrap_env")
+    @patch("ethoscope_node.utils.paths.migrate_config_dir")
+    @patch("bottle.request")
+    def test_setup_basic_info_config_dir_change_migrates_and_restarts(
+        self, mock_request, mock_migrate, mock_write_env
+    ):
+        """Choosing a new config dir migrates files, persists, and flags restart."""
+        old_dir = f"{self.temp_dir.name}/old_config"
+        new_dir = f"{self.temp_dir.name}/new_config"
+        self.mock_server.config_dir = old_dir
+        self.mock_server.ethoscope_data_dir = self.temp_dir.name
+        mock_migrate.return_value = ["ethoscope.conf", "ethoscope-node.db"]
+        mock_request.json = {"config_dir": new_dir, "data_dir": self.temp_dir.name}
+
+        result = self.api._setup_basic_info()
+
+        self.assertEqual(result["result"], "success")
+        self.assertTrue(result["restart_required"])
+        mock_migrate.assert_called_once_with(old_dir, new_dir)
+        mock_write_env.assert_called_once_with(self.temp_dir.name, new_dir)
+        self.assertIn("restart", result["message"].lower())
+
+    @patch("ethoscope_node.utils.paths.write_bootstrap_env")
+    @patch("os.makedirs")
+    @patch("bottle.request")
+    def test_setup_basic_info_config_dir_error(
+        self, mock_request, mock_makedirs, mock_write_env
+    ):
+        """A failure creating/persisting the config dir returns an error."""
+        self.mock_server.config_dir = f"{self.temp_dir.name}/old"
+        self.mock_server.ethoscope_data_dir = self.temp_dir.name
+        mock_makedirs.side_effect = PermissionError("denied")
+        mock_request.json = {"config_dir": "/root/forbidden"}
+
+        result = self.api._setup_basic_info()
+
+        self.assertEqual(result["result"], "error")
+        mock_write_env.assert_not_called()
+
     # ============================================================================
     # POST Endpoints - Admin User Tests
     # ============================================================================
@@ -431,6 +489,7 @@ class TestSetupAPI(unittest.TestCase):
         mock_request.json = {
             "username": "admin",
             "email": "admin@test.com",
+            "pin": "1234",
         }
 
         mock_db_class.side_effect = Exception("Database error")
@@ -439,6 +498,41 @@ class TestSetupAPI(unittest.TestCase):
 
         self.assertEqual(result["result"], "error")
         self.assertIn("Database error", result["message"])
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_setup_admin_user_missing_pin(self, mock_db_class, mock_request):
+        """With auth on, an admin without a PIN would be locked out — refuse here."""
+        self.api.config._settings["authentication"] = {"enabled": True}
+        mock_request.json = {
+            "username": "admin",
+            "fullname": "Admin User",
+            "email": "admin@test.com",
+        }
+
+        result = self.api._setup_admin_user()
+
+        self.assertEqual(result["result"], "error")
+        self.assertIn("PIN", result["message"])
+        # No user row should have been created or updated.
+        mock_db_class.return_value.addUser.assert_not_called()
+        mock_db_class.return_value.updateUser.assert_not_called()
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_setup_admin_user_short_pin(self, mock_db_class, mock_request):
+        """A 1-2 character PIN is almost certainly a typo — reject early."""
+        mock_request.json = {
+            "username": "admin",
+            "fullname": "Admin User",
+            "email": "admin@test.com",
+            "pin": "12",
+        }
+
+        result = self.api._setup_admin_user()
+
+        self.assertEqual(result["result"], "error")
+        self.assertIn("at least 4", result["message"])
 
     # ============================================================================
     # POST Endpoints - Additional User Tests
@@ -585,6 +679,46 @@ class TestSetupAPI(unittest.TestCase):
 
     @patch("bottle.request")
     @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_setup_add_incubator_duplicate_name_is_named(
+        self, mock_db_class, mock_request
+    ):
+        """A name clash must say so, not report a generic failure.
+
+        addIncubator() returns -1 both for a duplicate name and for a failed
+        INSERT; the handler must distinguish them so the user knows what to fix.
+        """
+        mock_request.json = {"name": "Incubator 1"}
+
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = -1
+        mock_db.getIncubatorByName.return_value = {"id": 1, "name": "Incubator 1"}
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "error")
+        self.assertIn("already exists", result["message"])
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_setup_add_incubator_db_error_points_at_log(
+        self, mock_db_class, mock_request
+    ):
+        """A failed INSERT (no name clash) must point the user at the log."""
+        mock_request.json = {"name": "miniPercival"}
+
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = -1
+        mock_db.getIncubatorByName.return_value = {}
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "error")
+        self.assertIn("node log", result["message"])
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
     def test_setup_update_incubator_success(self, mock_db_class, mock_request):
         """Test updating incubator successfully."""
         mock_request.json = {
@@ -605,6 +739,75 @@ class TestSetupAPI(unittest.TestCase):
 
     @patch("bottle.request")
     @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_setup_update_incubator_rename(self, mock_db_class, mock_request):
+        """Renaming looks the row up by id so the new name does not collide with
+        the `name` lookup keyword (regression: 'multiple values for name')."""
+        mock_request.json = {"original_name": "Old name", "name": "New name"}
+
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {"id": 5, "name": "Old name"}
+        mock_db.getAllIncubators.return_value = {}
+        mock_db.updateIncubator.return_value = 1
+        # No devices running here, so the busy guard does not block the rename.
+        self.api._devices_running_in_incubator = Mock(return_value=[])
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        call_args = mock_db.updateIncubator.call_args.kwargs
+        self.assertEqual(call_args["incubator_id"], 5)
+        self.assertEqual(call_args["name"], "New name")
+        self.assertNotIn("original_name", call_args)
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_rename_pushes_new_identity_to_bound_unit(
+        self, mock_db_class, mock_request
+    ):
+        """Renaming a bound incubator mirrors the new name onto its sensor."""
+        fake_api = self._install_fake_incubator_api()
+        mock_request.json = {"original_name": "incubator-1", "name": "Incubator_52"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {
+            "id": 3,
+            "name": "incubator-1",
+            "hostname": "incubator-1",
+        }
+        mock_db.getAllIncubators.return_value = {}
+        mock_db.updateIncubator.return_value = 1
+        self.api._devices_running_in_incubator = Mock(return_value=[])
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        fake_api.push_identity_to_unit.assert_called_once_with("Incubator_52")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_non_rename_update_does_not_push_identity(
+        self, mock_db_class, mock_request
+    ):
+        """A plain edit (no name change) does not re-push the sensor identity."""
+        fake_api = self._install_fake_incubator_api()
+        mock_request.json = {"original_name": "incubator-1", "location": "Room 5"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {
+            "id": 3,
+            "name": "incubator-1",
+            "hostname": "incubator-1",
+        }
+        mock_db.updateIncubator.return_value = 1
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        fake_api.push_identity_to_unit.assert_not_called()
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
     def test_setup_update_incubator_missing_original(self, mock_db_class, mock_request):
         """Test updating incubator without original name."""
         mock_request.json = {"location": "Room 102"}
@@ -614,6 +817,148 @@ class TestSetupAPI(unittest.TestCase):
         self.assertEqual(result["result"], "error")
         self.assertIn("Original incubator name is required", result["message"])
 
+    # ---- Virtual incubators: where the shoe box sits ----
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_virtual_incubator_defaults_to_the_room(
+        self, mock_db_class, mock_request
+    ):
+        """A shoe box with no stated parent is recorded as standing in the room."""
+        mock_request.json = {"name": "Box1", "type": "virtual"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 7
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(mock_db.addIncubator.call_args[1]["parent"], "Room")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_virtual_incubator_inside_a_physical_one(
+        self, mock_db_class, mock_request
+    ):
+        """Expected use: the box declares the incubator it is kept in."""
+        mock_request.json = {"name": "Box1", "type": "virtual", "parent": "Big"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 7
+        mock_db.getIncubatorByName.return_value = {"name": "Big", "type": "normal"}
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(mock_db.addIncubator.call_args[1]["parent"], "Big")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_virtual_incubator_with_unknown_parent_is_rejected(
+        self, mock_db_class, mock_request
+    ):
+        """Failure case: a parent that does not exist is refused, not guessed."""
+        mock_request.json = {"name": "Box1", "type": "virtual", "parent": "Ghost"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {}
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "error")
+        self.assertIn("Ghost", result["message"])
+        mock_db.addIncubator.assert_not_called()
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_normal_incubator_never_gets_a_parent(
+        self, mock_db_class, mock_request
+    ):
+        """Edge case: a parent sent for a physical incubator is dropped."""
+        mock_request.json = {"name": "Big", "type": "normal", "parent": "Other"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 7
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(mock_db.addIncubator.call_args[1]["parent"], "")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_update_moves_a_box_to_another_incubator(self, mock_db_class, mock_request):
+        """The box can be moved after creation."""
+        mock_request.json = {
+            "original_name": "Box1",
+            "type": "virtual",
+            "parent": "Big",
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.side_effect = lambda name, asdict=False: {
+            "Box1": {"id": 2, "name": "Box1", "type": "virtual", "parent": "Room"},
+            "Big": {"id": 1, "name": "Big", "type": "normal"},
+        }.get(name, {})
+        mock_db.getAllIncubators.return_value = {}
+        mock_db.updateIncubator.return_value = 1
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(mock_db.updateIncubator.call_args.kwargs["parent"], "Big")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_renaming_a_host_takes_its_boxes_along(self, mock_db_class, mock_request):
+        """A rename must not orphan the boxes kept inside the incubator."""
+        mock_request.json = {"original_name": "Big", "name": "Big_2"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {
+            "id": 1,
+            "name": "Big",
+            "type": "normal",
+        }
+        mock_db.getAllIncubators.return_value = {
+            "Box1": {"name": "Box1", "type": "virtual", "parent": "Big"},
+            "Box2": {"name": "Box2", "type": "virtual", "parent": "Room"},
+        }
+        mock_db.updateIncubator.return_value = 1
+        self.api._devices_running_in_incubator = Mock(return_value=[])
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        moved = [
+            call.kwargs
+            for call in mock_db.updateIncubator.call_args_list
+            if call.kwargs.get("name") == "Box1"
+        ]
+        self.assertEqual(moved, [{"name": "Box1", "parent": "Big_2"}])
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_deleting_a_host_sends_its_boxes_to_the_room(
+        self, mock_db_class, mock_request
+    ):
+        """Deleting the incubator leaves its boxes in the room, not dangling."""
+        mock_request.json = {"name": "Big"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.deleteIncubator.return_value = 1
+        mock_db.getAllIncubators.return_value = {
+            "Box1": {"name": "Box1", "type": "virtual", "parent": "Big"},
+        }
+        mock_db.updateIncubator.return_value = 1
+        self.api._devices_running_in_incubator = Mock(return_value=[])
+
+        result = self.api._setup_delete_incubator()
+
+        self.assertEqual(result["result"], "success")
+        self.assertIn("Box1", result["message"])
+        mock_db.updateIncubator.assert_called_once_with(name="Box1", parent="Room")
+
     # ---- T-cycle: period + anchor handling ----
 
     @patch("bottle.request")
@@ -622,7 +967,7 @@ class TestSetupAPI(unittest.TestCase):
     def test_add_incubator_with_tcycle_autostamps_anchor(
         self, _mock_time, mock_db_class, mock_request
     ):
-        """Period != 1440 with no anchor → anchor auto-stamped to now()."""
+        """No light regime to start from → anchor auto-stamped to now()."""
         mock_request.json = {
             "name": "T21",
             "light_period_minutes": 1260,
@@ -637,6 +982,88 @@ class TestSetupAPI(unittest.TestCase):
         call_args = mock_db.addIncubator.call_args[1]
         self.assertEqual(call_args["light_period_minutes"], 1260)
         self.assertEqual(call_args["light_cycle_anchor"], 1715000000.0)
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    @patch("ethoscope_node.api.setup_api.time.time", return_value=1715000000.0)
+    def test_add_tcycle_without_anchor_starts_at_todays_lights_on(
+        self, _mock_time, mock_db_class, mock_request
+    ):
+        """Clock times + a non-24 h period, no anchor → ZT0 is today's lights-on."""
+        mock_request.json = {
+            "name": "T28",
+            "light_period_minutes": 1680,
+            "lights_on": "09:00",
+            "lights_off": "21:00",
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 1
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        call_args = mock_db.addIncubator.call_args[1]
+        # 1715000000 is 2024-05-06 12:53:20 UTC; that day's 09:00 UTC:
+        self.assertEqual(call_args["light_cycle_anchor"], 1714986000.0)
+        self.assertEqual(call_args["lights_on"], "00:00")
+        self.assertEqual(call_args["lights_off"], "12:00")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_tcycle_with_anchor_keeps_times(self, mock_db_class, mock_request):
+        """A supplied anchor is the caller's choice; the offsets are left alone."""
+        mock_request.json = {
+            "name": "T28",
+            "light_period_minutes": 1680,
+            "light_cycle_anchor": 1714986000,
+            "lights_on": "00:00",
+            "lights_off": "14:00",
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 1
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        call_args = mock_db.addIncubator.call_args[1]
+        self.assertEqual(call_args["light_cycle_anchor"], 1714986000.0)
+        self.assertEqual(call_args["lights_on"], "00:00")
+        self.assertEqual(call_args["lights_off"], "14:00")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    @patch("ethoscope_node.api.setup_api.time.time", return_value=1715000000.0)
+    def test_update_to_tcycle_carries_on_from_the_24h_regime(
+        self, _mock_time, mock_db_class, mock_request
+    ):
+        """24 h → 28 h with no anchor: ZT0 is today's lights-on, even across midnight."""
+        mock_request.json = {
+            "original_name": "Box1",
+            "light_period_minutes": 1680,
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {
+            "name": "Box1",
+            "lights_on": "22:00",
+            "lights_off": "06:00",
+            "light_period_minutes": 1440,
+            "light_cycle_anchor": None,
+        }
+        mock_db.updateIncubator.return_value = 1
+        self.mock_server.device_scanner.get_all_devices_info.return_value = {}
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        call_args = mock_db.updateIncubator.call_args[1]
+        self.assertEqual(call_args["light_period_minutes"], 1680)
+        # 2024-05-06 22:00 UTC
+        self.assertEqual(call_args["light_cycle_anchor"], 1715032800.0)
+        self.assertEqual(call_args["lights_on"], "00:00")
+        self.assertEqual(call_args["lights_off"], "08:00")
 
     @patch("bottle.request")
     @patch("ethoscope_node.api.setup_api.ExperimentalDB")
@@ -774,6 +1201,52 @@ class TestSetupAPI(unittest.TestCase):
 
     @patch("bottle.request")
     @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_change_category_while_running_resends_unchanged_locked_fields(
+        self, mock_db_class, mock_request
+    ):
+        """The frontend resends every field on save; changing only the category
+        (with locked fields unchanged) must not be blocked while a device runs."""
+        mock_request.json = {
+            "original_name": "Box1",
+            "name": "Box1",
+            "type": "virtual",
+            # Locked fields resent verbatim (unchanged) by the form.
+            "lights_on": "09:00",
+            "lights_off": "21:00",
+            "active": 1,
+            "fade_in_seconds": 1,
+            "fade_out_seconds": 1,
+            "max_light": 100,
+            "crepuscular": 0,
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.getIncubatorByName.return_value = {
+            "id": 2,
+            "name": "Box1",
+            "lights_on": "09:00",
+            "lights_off": "21:00",
+            "active": 1,
+            "fade_in_seconds": 1,
+            "fade_out_seconds": 1,
+            "max_light": 100,
+            "crepuscular": 0,
+            "light_period_minutes": 1440,
+            "light_cycle_anchor": None,
+        }
+        mock_db.getAllIncubators.return_value = {}
+        mock_db.updateIncubator.return_value = 1
+        self.mock_server.device_scanner.get_all_devices_info.return_value = {
+            "etho_1": self._running_device("ETHO_001", "Box1"),
+        }
+
+        result = self.api._setup_update_incubator()
+
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(mock_db.updateIncubator.call_args.kwargs["type"], "virtual")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
     def test_update_busy_check_ignores_other_incubators(
         self, mock_db_class, mock_request
     ):
@@ -855,6 +1328,149 @@ class TestSetupAPI(unittest.TestCase):
         self.assertEqual(result["result"], "error")
         self.assertEqual(result["code"], "incubator_busy")
         mock_db.updateIncubator.assert_not_called()
+
+    # ---- Phase 2 fade fields + auto-push ----
+
+    def _install_fake_incubator_api(self):
+        """Attach a fake IncubatorAPI to the server registry so auto-push can find it."""
+        fake = Mock()
+        fake.__class__.__name__ = "IncubatorAPI"
+        fake.push_schedule_to_unit = Mock(return_value=True)
+        fake.push_identity_to_unit = Mock(return_value=True)
+        self.mock_server.api_modules = [fake]
+        return fake
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_incubator_accepts_fade_fields(self, mock_db_class, mock_request):
+        """Fade timing and max_light forward to addIncubator."""
+        mock_request.json = {
+            "name": "Fady",
+            "fade_in_seconds": 30,
+            "fade_out_seconds": 45,
+            "max_light": 80,
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 7
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        kwargs = mock_db.addIncubator.call_args[1]
+        self.assertEqual(kwargs["fade_in_seconds"], 30)
+        self.assertEqual(kwargs["fade_out_seconds"], 45)
+        self.assertEqual(kwargs["max_light"], 80)
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_incubator_with_hostname_forces_smart_with_setpoint(
+        self, mock_db_class, mock_request
+    ):
+        """Adopting a discovered unit forces type='smart' and forwards set_temp."""
+        mock_request.json = {
+            "name": "incubator-50",
+            "hostname": "incubator-50",
+            "set_temp": 24.0,
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 3
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        kwargs = mock_db.addIncubator.call_args[1]
+        self.assertEqual(kwargs["type"], "smart")
+        self.assertEqual(kwargs["hostname"], "incubator-50")
+        self.assertEqual(kwargs["set_temp"], 24.0)
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_virtual_incubator_drops_setpoint(self, mock_db_class, mock_request):
+        """A virtual (manual) incubator keeps its category and ignores set_temp."""
+        mock_request.json = {
+            "name": "Shoebox",
+            "type": "virtual",
+            "set_temp": 24.0,  # ignored: non-smart units have no temperature control
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 4
+
+        result = self.api._setup_add_incubator()
+
+        self.assertEqual(result["result"], "success")
+        kwargs = mock_db.addIncubator.call_args[1]
+        self.assertEqual(kwargs["type"], "virtual")
+        self.assertNotIn("set_temp", kwargs)
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_incubator_triggers_auto_push(self, mock_db_class, mock_request):
+        """Successful add fires the auto-push for new units."""
+        fake_api = self._install_fake_incubator_api()
+        mock_request.json = {"name": "AutoPush", "hostname": "incubator-9"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 1
+
+        self.api._setup_add_incubator()
+        fake_api.push_schedule_to_unit.assert_called_once_with("AutoPush")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_update_incubator_accepts_fade_fields_and_pushes(
+        self, mock_db_class, mock_request
+    ):
+        """Updating fade timing triggers an auto-push."""
+        fake_api = self._install_fake_incubator_api()
+        mock_request.json = {
+            "original_name": "Box1",
+            "fade_in_seconds": 5,
+            "fade_out_seconds": 10,
+            "max_light": 60,
+        }
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.updateIncubator.return_value = 1
+        # No running devices so the locked-field guard doesn't trip.
+        self.mock_server.device_scanner.get_all_devices_info.return_value = {}
+
+        result = self.api._setup_update_incubator()
+        self.assertEqual(result["result"], "success")
+        kwargs = mock_db.updateIncubator.call_args[1]
+        self.assertEqual(kwargs["fade_in_seconds"], 5)
+        self.assertEqual(kwargs["max_light"], 60)
+        fake_api.push_schedule_to_unit.assert_called_once_with("Box1")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_reset_anchor_triggers_auto_push(self, mock_db_class, mock_request):
+        """Resetting anchor also re-pushes the schedule to the firmware."""
+        fake_api = self._install_fake_incubator_api()
+        mock_request.json = {"name": "Box1"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.updateIncubator.return_value = 1
+        self.mock_server.device_scanner.get_all_devices_info.return_value = {}
+
+        self.api._setup_reset_incubator_anchor()
+        fake_api.push_schedule_to_unit.assert_called_once_with("Box1")
+
+    @patch("bottle.request")
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_add_incubator_swallows_push_errors(self, mock_db_class, mock_request):
+        """Auto-push errors must not break the response — best-effort policy."""
+        fake_api = self._install_fake_incubator_api()
+        fake_api.push_schedule_to_unit.side_effect = RuntimeError("boom")
+        mock_request.json = {"name": "AutoPush"}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.addIncubator.return_value = 1
+
+        result = self.api._setup_add_incubator()
+        self.assertEqual(result["result"], "success")  # response still succeeds
 
     # ============================================================================
     # POST Endpoints - Notification Tests
@@ -1190,9 +1806,10 @@ class TestSetupAPI(unittest.TestCase):
     # POST Endpoints - Virtual Sensor Tests
     # ============================================================================
 
+    @patch("ethoscope_node.api.setup_api.os.popen")
     @patch("bottle.request")
-    def test_setup_virtual_sensor_success(self, mock_request):
-        """Test virtual sensor setup successfully."""
+    def test_setup_virtual_sensor_success(self, mock_request, mock_popen):
+        """Enabling persists config (via save()) and restarts the service."""
         mock_request.json = {
             "enabled": True,
             "sensor_name": "weather-sensor",
@@ -1201,40 +1818,101 @@ class TestSetupAPI(unittest.TestCase):
             "api_key": "api_key_123",
         }
 
-        self.api.config.config = {}
-        self.api.config.save_config = Mock()
+        self.api.config.content = {}
+        self.mock_server.is_dockerized = False
+        mock_popen.return_value.__enter__ = Mock(
+            return_value=Mock(read=Mock(return_value=""))
+        )
+        mock_popen.return_value.__exit__ = Mock(return_value=False)
 
         result = self.api._setup_virtual_sensor()
 
         self.assertEqual(result["result"], "success")
-        self.api.config.save_config.assert_called_once()
-        vs_config = self.api.config.config["virtual_sensor"]
+        self.api.config.save.assert_called_once()
+        vs_config = self.api.config.content["virtual_sensor"]
         self.assertTrue(vs_config["enabled"])
         self.assertEqual(vs_config["sensor_name"], "weather-sensor")
+        self.assertEqual(vs_config["api_key"], "api_key_123")
+        # Enabling should enable + restart the systemd unit.
+        invoked = " ".join(c.args[0] for c in mock_popen.call_args_list)
+        self.assertIn("enable ethoscope_sensor_virtual.service", invoked)
+        self.assertIn("restart ethoscope_sensor_virtual.service", invoked)
 
     @patch("bottle.request")
     def test_setup_virtual_sensor_missing_fields(self, mock_request):
-        """Test virtual sensor setup with missing required fields."""
+        """Missing required fields when enabled returns an error and no save."""
         mock_request.json = {"enabled": True}
+        self.api.config.content = {}
 
         result = self.api._setup_virtual_sensor()
 
         self.assertEqual(result["result"], "error")
         self.assertIn("Missing required field", result["message"])
+        self.api.config.save.assert_not_called()
 
+    @patch("ethoscope_node.api.setup_api.os.popen")
     @patch("bottle.request")
-    def test_setup_virtual_sensor_disabled(self, mock_request):
-        """Test virtual sensor setup when disabled."""
+    def test_setup_virtual_sensor_disabled(self, mock_request, mock_popen):
+        """Disabling persists config and stops + disables the service."""
         mock_request.json = {"enabled": False}
 
-        self.api.config.config = {}
-        self.api.config.save_config = Mock()
+        self.api.config.content = {}
+        self.mock_server.is_dockerized = False
+        mock_popen.return_value.__enter__ = Mock(
+            return_value=Mock(read=Mock(return_value=""))
+        )
+        mock_popen.return_value.__exit__ = Mock(return_value=False)
 
         result = self.api._setup_virtual_sensor()
 
         self.assertEqual(result["result"], "success")
-        vs_config = self.api.config.config["virtual_sensor"]
+        self.api.config.save.assert_called_once()
+        vs_config = self.api.config.content["virtual_sensor"]
         self.assertFalse(vs_config["enabled"])
+        invoked = " ".join(c.args[0] for c in mock_popen.call_args_list)
+        self.assertIn("disable --now ethoscope_sensor_virtual.service", invoked)
+
+    @patch("ethoscope_node.api.setup_api.os.popen")
+    @patch("bottle.request")
+    def test_setup_virtual_sensor_dockerized_skips_systemctl(
+        self, mock_request, mock_popen
+    ):
+        """In docker deployments systemctl is not invoked."""
+        mock_request.json = {
+            "enabled": True,
+            "sensor_name": "weather-sensor",
+            "location": "Lab 1",
+        }
+        self.api.config.content = {}
+        self.mock_server.is_dockerized = True
+
+        result = self.api._setup_virtual_sensor()
+
+        self.assertEqual(result["result"], "success")
+        mock_popen.assert_not_called()
+
+    def test_get_virtual_sensor_returns_stored_config(self):
+        """GET /setup/virtual-sensor returns the persisted virtual_sensor section."""
+        stored = {
+            "enabled": True,
+            "sensor_name": "weather-sensor",
+            "location": "Lab 1",
+            "weather_location": "London,UK",
+            "api_key": "api_key_123",
+        }
+        self.api.config.content = {"virtual_sensor": stored}
+
+        result = self.api._get_virtual_sensor()
+
+        self.assertEqual(result, stored)
+
+    def test_get_virtual_sensor_empty_when_unset(self):
+        """GET returns an empty dict when no virtual sensor is configured."""
+        self.api.config.content = {}
+
+        result = self.api._get_virtual_sensor()
+
+        self.assertEqual(result, {})
 
     @patch("bottle.request")
     @patch("urllib.request.urlopen")
@@ -1380,6 +2058,50 @@ class TestSetupAPI(unittest.TestCase):
 
         self.assertEqual(result["result"], "error")
         self.assertIn("Setup error", result["message"])
+
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_complete_setup_blocked_when_auth_on_but_no_admin_pin(self, mock_db_class):
+        """Auth on + no admin with a PIN would lock the operator out — refuse.
+
+        Mirrors issue #221: Analía's wizard left the node in this state and she
+        could not log back in.
+        """
+        self.api.config._settings["authentication"] = {"enabled": True}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        # An admin row exists but has no PIN — exactly the broken state.
+        mock_db.has_admin_with_pin.return_value = False
+
+        result = self.api._complete_setup()
+
+        self.assertEqual(result["result"], "error")
+        self.assertIn("PIN", result["message"])
+        self.api.config.complete_setup.assert_not_called()
+
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_complete_setup_allowed_when_auth_off(self, mock_db_class):
+        """If the operator deliberately disabled auth, no PIN check applies."""
+        self.api.config._settings["authentication"] = {"enabled": False}
+
+        result = self.api._complete_setup()
+
+        self.assertEqual(result["result"], "success")
+        self.api.config.complete_setup.assert_called_once()
+        # DB shouldn't even be opened when auth is off.
+        mock_db_class.assert_not_called()
+
+    @patch("ethoscope_node.api.setup_api.ExperimentalDB")
+    def test_complete_setup_allowed_with_valid_admin(self, mock_db_class):
+        """Happy path: auth on, admin with PIN — proceed."""
+        self.api.config._settings["authentication"] = {"enabled": True}
+        mock_db = Mock()
+        mock_db_class.return_value = mock_db
+        mock_db.has_admin_with_pin.return_value = True
+
+        result = self.api._complete_setup()
+
+        self.assertEqual(result["result"], "success")
+        self.api.config.complete_setup.assert_called_once()
 
     def test_reset_setup_success(self):
         """Test resetting setup successfully."""

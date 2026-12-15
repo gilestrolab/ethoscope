@@ -6,16 +6,69 @@ selection model: users choose a trigger condition (WHEN to stimulate) and
 a stimulus action (WHAT to deliver), and this class wires them together.
 
 All mAGO-based hardware uses the same OptoMotor interface; the channel
-mapping is derived automatically from the action's channel_type.
+mapping is chosen automatically from the action's channel_type, what the
+module reports it drives, and the arena's number of ROIs (channel_maps.py).
 """
 
+import inspect
 import logging
 
 from ethoscope.hardware.interfaces.optomotor import OptoMotor
 from ethoscope.stimulators.actions import ACTION_REGISTRY
 from ethoscope.stimulators.channel_maps import get_channel_map
 from ethoscope.stimulators.stimulators import BaseStimulator, HasInteractedVariable
-from ethoscope.stimulators.triggers import TRIGGER_REGISTRY
+from ethoscope.stimulators.triggers import TRIGGER_REGISTRY, ScheduledTrigger
+
+# The count, in the module's reply to T, of what each channel type drives.
+_CAPABILITY_OF = {"motor": "motors", "led": "leds", "valve": "valves"}
+
+
+def _module_capabilities(hardware_connection, action_type):
+    """
+    Read what the attached module drives, and check it can deliver the stimulus.
+
+    Args:
+        hardware_connection: The run's HardwareConnection.
+        action_type (str): The stimulus, a key of ACTION_REGISTRY.
+
+    Returns:
+        dict: The counts the module reports, e.g. ``{"motors": 10, "valves": 0,
+        "leds": 10}``; empty when the module did not answer, in which case the
+        default maps are used.
+
+    Raises:
+        ValueError: If the module reports none of what the stimulus drives.
+            Sent anyway, a motor pulse on an LED module lights the LEDs on the
+            motor channels, and an LED pulse on a valve module opens valves.
+    """
+    try:
+        reply = hardware_connection.interrogate()
+    except Exception as e:
+        logging.warning(f"Could not interrogate module: {e}. Using default maps.")
+        return {}
+
+    capabilities = reply.get("capabilities") if isinstance(reply, dict) else None
+    if not isinstance(capabilities, dict):
+        logging.warning(
+            "The module did not report its capabilities. Using default maps."
+        )
+        return {}
+    capabilities = {k: v for k, v in capabilities.items() if isinstance(v, int)}
+
+    needed = _CAPABILITY_OF[ACTION_REGISTRY[action_type].channel_type]
+    if capabilities.get(needed) == 0:
+        module = reply.get("module")
+        name = module.get("name") if isinstance(module, dict) else None
+        raise ValueError(
+            f"The attached module ({name or 'unnamed'}) has no {needed}, so it "
+            f"cannot deliver a {action_type.replace('_', ' ')}. It drives "
+            f"{capabilities.get('motors', 0)} motors, "
+            f"{capabilities.get('valves', 0)} valves and "
+            f"{capabilities.get('leds', 0)} LEDs."
+        )
+
+    logging.info(f"Module reports {capabilities}")
+    return capabilities
 
 
 class ComposedStimulator(BaseStimulator):
@@ -23,11 +76,15 @@ class ComposedStimulator(BaseStimulator):
     Configurable stimulator that composes a trigger condition with a stimulus action.
 
     This is the recommended stimulator for all mAGO-based hardware. Users select:
-    1. A trigger condition (inactivity, midline crossing, periodic, time-restricted)
+    1. A trigger condition (inactivity, activity, midline crossing, periodic)
     2. A stimulus action (motor pulse, LED pulse, LED pulse train, valve pulse)
 
+    Any trigger can additionally be restricted to a recurring daily window by
+    setting time_restricted, which wraps it in a ScheduledTrigger.
+
     The ComposedStimulator handles channel mapping automatically based on the
-    selected action type.
+    selected action type, the attached module and the arena, and refuses a
+    stimulus the module has nothing to deliver with.
     """
 
     _HardwareInterfaceClass = OptoMotor
@@ -43,13 +100,11 @@ class ComposedStimulator(BaseStimulator):
                 "default": "inactivity",
                 "options": [
                     {"value": "inactivity", "label": "Inactivity (sleep deprivation)"},
+                    {"value": "activity", "label": "Activity (sustained movement)"},
                     {"value": "midline_crossing", "label": "Midline crossing"},
                     {"value": "periodic", "label": "Periodic (constitutive)"},
-                    {
-                        "value": "time_restricted",
-                        "label": "Time-restricted inactivity",
-                    },
                 ],
+                "section": "Trigger",
             },
             # --- Trigger-specific arguments ---
             {
@@ -61,8 +116,9 @@ class ComposedStimulator(BaseStimulator):
                 "description": "Velocity correction coefficient",
                 "default": 3.0e-3,
                 "depends_on": {
-                    "trigger_type": ["inactivity", "time_restricted"],
+                    "trigger_type": ["inactivity", "activity", "time_restricted"],
                 },
+                "section": "Trigger",
             },
             {
                 "type": "number",
@@ -75,6 +131,33 @@ class ComposedStimulator(BaseStimulator):
                 "depends_on": {
                     "trigger_type": ["inactivity", "time_restricted"],
                 },
+                "section": "Trigger",
+            },
+            {
+                "type": "number",
+                "min": 10,
+                "max": 3600,
+                "step": 1,
+                "name": "min_active_time",
+                "description": "Activity window before stimulation (s)",
+                "default": 120,
+                "depends_on": {
+                    "trigger_type": ["activity"],
+                },
+                "section": "Trigger",
+            },
+            {
+                "type": "number",
+                "min": 0.05,
+                "max": 1.0,
+                "step": 0.05,
+                "name": "activity_threshold",
+                "description": "Fraction of the window the animal must be active for",
+                "default": 0.85,
+                "depends_on": {
+                    "trigger_type": ["activity"],
+                },
+                "section": "Trigger",
             },
             {
                 "type": "number",
@@ -87,11 +170,13 @@ class ComposedStimulator(BaseStimulator):
                 "depends_on": {
                     "trigger_type": [
                         "inactivity",
+                        "activity",
                         "midline_crossing",
                         "periodic",
                         "time_restricted",
                     ],
                 },
+                "section": "Trigger",
             },
             {
                 "type": "number",
@@ -102,6 +187,7 @@ class ComposedStimulator(BaseStimulator):
                 "description": "Minimum seconds between stimulations",
                 "default": 60,
                 "depends_on": {"trigger_type": ["midline_crossing"]},
+                "section": "Trigger",
             },
             {
                 "type": "number",
@@ -112,33 +198,7 @@ class ComposedStimulator(BaseStimulator):
                 "description": "Seconds between periodic stimulations",
                 "default": 60,
                 "depends_on": {"trigger_type": ["periodic"]},
-            },
-            {
-                "type": "number",
-                "min": 1,
-                "max": 24,
-                "step": 0.5,
-                "name": "daily_duration_hours",
-                "description": "Hours active per day",
-                "default": 8,
-                "depends_on": {"trigger_type": ["time_restricted"]},
-            },
-            {
-                "type": "number",
-                "min": 1,
-                "max": 168,
-                "step": 0.5,
-                "name": "interval_hours",
-                "description": "Hours between active periods",
-                "default": 24,
-                "depends_on": {"trigger_type": ["time_restricted"]},
-            },
-            {
-                "type": "str",
-                "name": "daily_start_time",
-                "description": "Daily start time (HH:MM:SS)",
-                "default": "09:00:00",
-                "depends_on": {"trigger_type": ["time_restricted"]},
+                "section": "Trigger",
             },
             # --- Action selection ---
             {
@@ -152,6 +212,7 @@ class ComposedStimulator(BaseStimulator):
                     {"value": "led_pulse_train", "label": "LED pulse train"},
                     {"value": "valve_pulse", "label": "Valve/odour pulse"},
                 ],
+                "section": "Stimulus",
             },
             # --- Action-specific arguments ---
             {
@@ -165,6 +226,7 @@ class ComposedStimulator(BaseStimulator):
                 "depends_on": {
                     "action_type": ["motor_pulse", "led_pulse", "valve_pulse"],
                 },
+                "section": "Stimulus",
             },
             {
                 "type": "number",
@@ -175,6 +237,7 @@ class ComposedStimulator(BaseStimulator):
                 "description": "LED ON duration per cycle (ms)",
                 "default": 100,
                 "depends_on": {"action_type": ["led_pulse_train"]},
+                "section": "Stimulus",
             },
             {
                 "type": "number",
@@ -185,6 +248,7 @@ class ComposedStimulator(BaseStimulator):
                 "description": "LED OFF duration per cycle (ms)",
                 "default": 100,
                 "depends_on": {"action_type": ["led_pulse_train"]},
+                "section": "Stimulus",
             },
             {
                 "type": "number",
@@ -195,13 +259,53 @@ class ComposedStimulator(BaseStimulator):
                 "description": "Number of ON/OFF cycles",
                 "default": 5,
                 "depends_on": {"action_type": ["led_pulse_train"]},
+                "section": "Stimulus",
             },
-            # --- Schedule ---
+            # --- Timing: when the stimulator is live at all. Cross-cutting, so it
+            #     comes last rather than sitting among the trigger's own settings. ---
             {
                 "type": "date_range",
                 "name": "date_range",
                 "description": "Active time period",
                 "default": "",
+                "section": "Timing",
+            },
+            {
+                "type": "boolean",
+                "name": "time_restricted",
+                "description": "Restrict stimulation to a daily time window",
+                "default": False,
+                "section": "Timing",
+            },
+            {
+                "type": "number",
+                "min": 1,
+                "max": 24,
+                "step": 0.5,
+                "name": "daily_duration_hours",
+                "description": "Hours active per day",
+                "default": 8,
+                "depends_on": {"time_restricted": [True]},
+                "section": "Timing",
+            },
+            {
+                "type": "number",
+                "min": 1,
+                "max": 168,
+                "step": 0.5,
+                "name": "interval_hours",
+                "description": "Hours between active periods",
+                "default": 24,
+                "depends_on": {"time_restricted": [True]},
+                "section": "Timing",
+            },
+            {
+                "type": "str",
+                "name": "daily_start_time",
+                "description": "Daily start time (HH:MM:SS)",
+                "default": "09:00:00",
+                "depends_on": {"time_restricted": [True]},
+                "section": "Timing",
             },
         ],
     }
@@ -211,15 +315,18 @@ class ComposedStimulator(BaseStimulator):
         hardware_connection,
         trigger_type="inactivity",
         action_type="motor_pulse",
-        # Inactivity / time-restricted trigger args
+        # Inactivity / activity trigger args
         velocity_correction_coef=3.0e-3,
         min_inactive_time=120,
+        min_active_time=120,
+        activity_threshold=0.85,
         stimulus_probability=1.0,
         # Midline crossing trigger args
         refractory_period_s=60,
         # Periodic trigger args
         interval_seconds=60,
-        # Time-restricted trigger args
+        # Time restriction: applies to any trigger
+        time_restricted=False,
         daily_duration_hours=8,
         interval_hours=24,
         daily_start_time="09:00:00",
@@ -232,7 +339,6 @@ class ComposedStimulator(BaseStimulator):
         date_range="",
         roi_template_config=None,
     ):
-        # Build trigger kwargs based on trigger type
         trigger_cls = TRIGGER_REGISTRY.get(trigger_type)
         if trigger_cls is None:
             raise ValueError(
@@ -240,34 +346,37 @@ class ComposedStimulator(BaseStimulator):
                 f"Options: {list(TRIGGER_REGISTRY.keys())}"
             )
 
-        trigger_kwargs = {}
-        if trigger_type == "inactivity":
-            trigger_kwargs = {
-                "velocity_correction_coef": velocity_correction_coef,
-                "min_inactive_time": min_inactive_time,
-                "stimulus_probability": stimulus_probability,
-            }
-        elif trigger_type == "midline_crossing":
-            trigger_kwargs = {
-                "stimulus_probability": stimulus_probability,
-                "refractory_period_s": refractory_period_s,
-            }
-        elif trigger_type == "periodic":
-            trigger_kwargs = {
-                "interval_seconds": interval_seconds,
-                "stimulus_probability": stimulus_probability,
-            }
-        elif trigger_type == "time_restricted":
-            trigger_kwargs = {
-                "velocity_correction_coef": velocity_correction_coef,
-                "min_inactive_time": min_inactive_time,
-                "stimulus_probability": stimulus_probability,
-                "daily_duration_hours": daily_duration_hours,
-                "interval_hours": interval_hours,
-                "daily_start_time": daily_start_time,
-            }
+        # Reason: dispatching on trigger_type with an if/elif chain fails open —
+        # a trigger whose branch is missing would be built with all defaults and
+        # silently discard the user's parameters. Matching against the trigger's
+        # own signature instead means a new trigger wires itself up.
+        candidate_args = {
+            "velocity_correction_coef": velocity_correction_coef,
+            "min_inactive_time": min_inactive_time,
+            "min_active_time": min_active_time,
+            "activity_threshold": activity_threshold,
+            "stimulus_probability": stimulus_probability,
+            "refractory_period_s": refractory_period_s,
+            "interval_seconds": interval_seconds,
+            "daily_duration_hours": daily_duration_hours,
+            "interval_hours": interval_hours,
+            "daily_start_time": daily_start_time,
+        }
+        accepted = inspect.signature(trigger_cls.__init__).parameters
+        trigger_kwargs = {k: v for k, v in candidate_args.items() if k in accepted}
 
         self._trigger = trigger_cls(**trigger_kwargs)
+
+        # Time restriction is a modifier, not a trigger: it wraps whatever was
+        # selected. The deprecated "time_restricted" trigger_type already embeds
+        # its own scheduler, so it must not be wrapped a second time.
+        if time_restricted and trigger_type != "time_restricted":
+            self._trigger = ScheduledTrigger(
+                self._trigger,
+                daily_duration_hours=daily_duration_hours,
+                interval_hours=interval_hours,
+                daily_start_time=daily_start_time,
+            )
 
         # Build action
         action_cls = ACTION_REGISTRY.get(action_type)
@@ -289,32 +398,49 @@ class ComposedStimulator(BaseStimulator):
 
         self._action = action_cls(**action_kwargs)
 
-        # Interrogate module to get actual capabilities for channel map selection
-        led_count = None
-        try:
-            module_info = hardware_connection.interrogate()
-            led_count = module_info.get("capabilities", {}).get("leds")
-            logging.info(
-                f"Module reports {led_count} LEDs, "
-                f"{module_info.get('capabilities', {}).get('motors')} motors"
-            )
-        except Exception as e:
-            logging.warning(
-                f"Could not interrogate module: {e}. Using default channel map."
-            )
+        # The module's capabilities choose the channel map, and say whether it
+        # can deliver this stimulus at all.
+        self._capabilities = _module_capabilities(hardware_connection, action_type)
 
-        # Derive channel map from action's channel type and module capabilities
-        self._roi_to_channel = get_channel_map(
-            self._action.channel_type, led_count=led_count
-        )
+        # The arena is not known yet: until bind_arena(), the 20-tube layout.
+        self._n_rois = None
+        self._roi_to_channel = self._channel_map()
 
         logging.info(
             f"ComposedStimulator initialized: trigger={trigger_type}, "
-            f"action={action_type}, channels={self._action.channel_type}, "
+            f"time_restricted={bool(time_restricted)}, action={action_type}, "
+            f"channels={self._action.channel_type}, "
             f"mapped_rois={len(self._roi_to_channel)}"
         )
 
         super().__init__(hardware_connection, date_range, roi_template_config)
+
+    def _channel_map(self):
+        """Return the ROI-to-channel map for this stimulus, module and arena."""
+        return get_channel_map(
+            self._action.channel_type,
+            led_count=self._capabilities.get("leds"),
+            n_rois=self._n_rois,
+        )
+
+    def bind_arena(self, rois):
+        """
+        Choose the channel map for the arena's layout (10 or 20 tubes).
+
+        Args:
+            rois (list): The arena's ROIs.
+        """
+        self._n_rois = len(rois)
+        self._roi_to_channel = self._channel_map()
+        if self._n_rois not in (10, 20):
+            logging.warning(
+                f"No channel map is made for an arena of {self._n_rois} ROIs; "
+                f"using the {'10' if self._n_rois <= 10 else '20'}-tube layout."
+            )
+        logging.info(
+            f"ComposedStimulator: {self._action.channel_type} channels for "
+            f"{self._n_rois} ROIs: {self._roi_to_channel}"
+        )
 
     def bind_tracker(self, tracker):
         """Bind tracker to both the stimulator and the trigger."""

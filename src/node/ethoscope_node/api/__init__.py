@@ -10,6 +10,7 @@ Modules:
 - device_api: Device management and control
 - backup_api: Backup system management
 - sensor_api: Sensor data and configuration
+- storage_api: Device storage inspection and reclaiming
 - roi_template_api: ROI template management
 - node_api: Node system management
 - file_api: File operations and downloads
@@ -25,10 +26,12 @@ from .bugreport_api import BugReportAPI
 from .database_api import DatabaseAPI
 from .device_api import DeviceAPI
 from .file_api import FileAPI
+from .incubator_api import IncubatorAPI
 from .node_api import NodeAPI
 from .roi_template_api import ROITemplateAPI
 from .sensor_api import SensorAPI
 from .setup_api import SetupAPI
+from .storage_api import StorageAPI
 from .tunnel_utils import TunnelUtils
 
 __all__ = [
@@ -36,11 +39,13 @@ __all__ = [
     "DeviceAPI",
     "BackupAPI",
     "SensorAPI",
+    "IncubatorAPI",
     "ROITemplateAPI",
     "NodeAPI",
     "FileAPI",
     "DatabaseAPI",
     "SetupAPI",
+    "StorageAPI",
     "TunnelUtils",
     "AuthAPI",
     "BugReportAPI",

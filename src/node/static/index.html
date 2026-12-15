@@ -35,12 +35,15 @@
     <script src="static/js/controllers/ethoscopeDirectives.js"></script>
     <script src="static/js/controllers/ethoscopeBackupService.js"></script>
     <script src="static/js/controllers/ethoscopeFormService.js"></script>
+    <script src="static/js/controllers/ethoscopeStorageService.js"></script>
+    <script src="static/js/controllers/nodeFilesService.js"></script>
     <script src="static/js/controllers/ethoscopeController.js"></script>
     <script src="static/js/controllers/moreController.js"></script>
     <script src="static/js/controllers/experimentsController.js"></script>
     <script src="static/js/controllers/resourcesController.js"></script>
     <!-- sensorsController.js replaced by sensorsManagementController.js -->
     <script src="static/js/controllers/usersController.js"></script>
+    <script src="static/js/controllers/lightCycle.js"></script>
     <script src="static/js/controllers/incubatorsController.js"></script>
     <script src="static/js/controllers/sensorsManagementController.js"></script>
     <script src="static/js/controllers/installationWizardController.js"></script>
@@ -95,10 +98,10 @@
                                 </div>
                             </li>
                             <li role="separator" class="divider"></li>
-                            <li><a href="#" ng-click="showChangePin()" onclick="return false;">
+                            <li ng-if="authEnabled"><a href="#" ng-click="showChangePin()" onclick="return false;">
                                 <i class="fa fa-key"></i> Change PIN
                             </a></li>
-                            <li role="separator" class="divider"></li>
+                            <li ng-if="authEnabled" role="separator" class="divider"></li>
                             <li><a href="#" ng-click="logout()" onclick="return false;">
                                 <i class="fa fa-sign-out-alt"></i> Logout
                             </a></li>

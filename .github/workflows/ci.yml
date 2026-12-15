@@ -14,11 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Test only versions used in deployment:
-        # - Python 3.9: Raspbian Bullseye (Ethoscope devices)
-        # - Python 3.11: Raspbian Bookworm & Arch Linux (Node server)
-        # - Python 3.12: Latest Arch Linux (Node server)
-        python-version: ['3.9', '3.11', '3.12']
+        # Test only the versions the platform is deployed on:
+        # - Python 3.13: Raspberry Pi OS Trixie (ethoscopes)
+        # - Python 3.14: Arch Linux (node server)
+        # 3.11 and 3.12 (Bookworm, older Arch) are no longer deployed.
+        python-version: ['3.13', '3.14']
 
     steps:
     - name: Checkout code
@@ -36,7 +36,6 @@ jobs:
         sudo apt-get install -y \
           libopencv-dev \
           python3-opencv \
-          libatlas-base-dev \
           libhdf5-dev \
           libcap-dev
 
@@ -83,7 +82,7 @@ jobs:
       fail-fast: false
       matrix:
         # Test only versions used in deployment (same as device)
-        python-version: ['3.9', '3.11', '3.12']
+        python-version: ['3.13', '3.14']
 
     steps:
     - name: Checkout code
@@ -101,7 +100,6 @@ jobs:
         sudo apt-get install -y \
           libopencv-dev \
           python3-opencv \
-          libatlas-base-dev \
           libhdf5-dev \
           libcap-dev
 
@@ -158,10 +156,10 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
         cache: 'pip'
 
     - name: Install system dependencies
@@ -170,7 +168,6 @@ jobs:
         sudo apt-get install -y \
           libopencv-dev \
           python3-opencv \
-          libatlas-base-dev \
           libhdf5-dev \
           libcap-dev
 

@@ -1,12 +1,17 @@
+import copy
 import datetime
+import grp
 import json
 import logging
 import os
 import shutil
 import socket
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from ethoscope_node.utils.paths import resolve_config_dir
 
 # Configuration validation constants
 USERS_KEYS = [
@@ -22,8 +27,87 @@ USERS_KEYS = [
 ]
 INCUBATORS_KEYS = ["id", "name", "location", "owner", "description"]
 
-# Module-level default configuration file path
-_default_config_file = "/etc/ethoscope/ethoscope.conf"
+# Permissions applied to the node's SSH key material.
+#
+# The private key is 0600 because OpenSSH gives us no choice: sshkey_perm_ok()
+# refuses to load a private key whose mode has any group or other bit set, so a
+# group-readable key is not a shared key, it is a key that its own owner cannot
+# use ("Permissions 0640 ... are too open ... This private key will be
+# ignored"). Making it group-readable to match the system-wide IdentityFile the
+# node advertises simply broke ssh for whichever account owns the key - which
+# on a normal install is the account the admin logs in as.
+#
+# The directory and the public key stay group-accessible: that is the half of
+# the sharing that does work, and it is what lets another account run
+# ssh-copy-id or read the pair's fingerprint.
+SSH_KEYS_DIR_MODE = 0o750
+SSH_PRIVATE_KEY_MODE = 0o600
+SSH_PUBLIC_KEY_MODE = 0o644
+
+# Group that owns the key material: "node", the group that comes with the node
+# account on a standard install. Sites that run the node under a different
+# account point ETHOSCOPE_SSH_KEY_GROUP at their own group, which systemd picks
+# up from the bootstrap env file like the other path settings.
+#
+# Note this grants nothing on its own - the group has to exist and the accounts
+# that need it have to be members of it. Where it is missing,
+# _apply_ssh_key_permissions says so and names the two commands.
+DEFAULT_SSH_KEY_GROUP = "node"
+
+# Delimiters of the stanza the node owns in /etc/ssh/ssh_config. The end marker
+# is what lets a later run find the whole block and replace it; blocks written
+# before it existed are recognised by their shape (see
+# _replace_ssh_config_block).
+SSH_CONFIG_MARKER = "# Ethoscope SSH configuration"
+SSH_CONFIG_END_MARKER = "# End of Ethoscope SSH configuration"
+
+# PINs only protect anything while authentication is on, so they are required
+# only then. Turning authentication on with no administrator able to log in
+# would lock everyone out of the node, which is what this message refuses.
+MIN_PIN_LENGTH = 4
+PIN_REQUIRED_MESSAGE = "PIN is required while authentication is enabled"
+ADMIN_PIN_REQUIRED_MESSAGE = (
+    "Authentication cannot be turned on: no active administrator has a PIN. "
+    "Set a PIN for an administrator first."
+)
+
+
+def is_auth_enabled(settings: dict[str, Any]) -> bool:
+    """
+    Read the authentication switch from a settings dictionary.
+
+    Args:
+        settings (dict): The node settings (EthoscopeConfiguration._settings).
+
+    Returns:
+        bool: True if authentication is turned on.
+    """
+    return bool((settings.get("authentication") or {}).get("enabled", False))
+
+
+def check_new_pin(pin: str, auth_enabled: bool) -> str | None:
+    """
+    Check the PIN given for a new user (or set on an administrator).
+
+    Args:
+        pin (str): The PIN as submitted, already stripped; empty if none.
+        auth_enabled (bool): Whether authentication is currently on.
+
+    Returns:
+        str | None: Why the PIN is refused, or None if it is acceptable.
+    """
+    if not pin:
+        return PIN_REQUIRED_MESSAGE if auth_enabled else None
+    if len(pin) < MIN_PIN_LENGTH:
+        return f"PIN must be at least {MIN_PIN_LENGTH} characters"
+    return None
+
+
+# Module-level default configuration file path.
+# Resolved from ETHOSCOPE_CONFIG_DIR / {ETHOSCOPE_DATA_DIR}/config at import time
+# (systemd sets these from the bootstrap env file before the process starts).
+# server.py overrides this via set_default_config_file() with the CLI-resolved path.
+_default_config_file = os.path.join(resolve_config_dir(), "ethoscope.conf")
 
 
 def set_default_config_file(path: str) -> None:
@@ -52,7 +136,7 @@ class ConfigurationValidationError(ConfigurationError):
     pass
 
 
-def migrate_conf_file(file_path: str, destination: str = "/etc/ethoscope") -> bool:
+def migrate_conf_file(file_path: str, destination: str | None = None) -> bool:
     """
     Migrate configuration file to new location.
 
@@ -66,6 +150,8 @@ def migrate_conf_file(file_path: str, destination: str = "/etc/ethoscope") -> bo
     Raises:
         ConfigurationError: If migration fails
     """
+    if destination is None:
+        destination = resolve_config_dir()
     try:
         if not os.path.isfile(file_path):
             return False
@@ -108,7 +194,11 @@ class EthoscopeConfiguration:
                 "description": "Where video chunks (h264) will be saved by the backup daemon",
             },
             "temporary": {
-                "path": "/tmp/ethoscope",
+                # Asking the platform rather than hardcoding /tmp: same
+                # directory in practice, but it honours TMPDIR, so a node that
+                # wants downloads off the root filesystem can say so without
+                # editing the config of every install.
+                "path": os.path.join(tempfile.gettempdir(), "ethoscope"),
                 "description": "A temporary location for downloading data.",
             },
         },
@@ -156,6 +246,17 @@ class EthoscopeConfiguration:
             "enabled": True,
             "cooldown_seconds": 3600,
             "storage_warning_threshold": 80,
+            # Pre-flight gates for starting a run, read by
+            # device_storage.thresholds_for(). Separate from the notification
+            # threshold above: a message at 80% is cheap, a dialog at 80% in front
+            # of every start is not. Video is held to a higher bar than tracking
+            # because it writes about two orders of magnitude more per day.
+            "storage_start_warning_percent": 90,
+            "min_free_gb_tracking": 2,
+            "min_free_gb_video": 10,
+            # The percentage gate is ignored while this much space is still free, so
+            # a large disk at 91% is not reported as a problem.
+            "storage_percent_warning_ceiling_gb": 25,
             "device_timeout_minutes": 30,
             "unreachable_timeout_minutes": 20,
             "graceful_shutdown_grace_minutes": 5,
@@ -190,6 +291,11 @@ class EthoscopeConfiguration:
         },
         "device_options": {
             "enable_mysql_result_writer": False,  # Set to True to enable MariaDB/MySQL result writer option
+        },
+        "retention": {
+            # Default age, in days, offered when deleting old runs from the node's
+            # files page. Nothing is ever deleted automatically. 0 = keep everything.
+            "days": 365,
         },
     }
 
@@ -294,8 +400,6 @@ class EthoscopeConfiguration:
         Returns:
             Merged configuration data
         """
-        import copy
-
         merged = copy.deepcopy(self.DEFAULT_SETTINGS)
 
         def deep_merge(target: dict, source: dict) -> dict:
@@ -380,7 +484,13 @@ class EthoscopeConfiguration:
         # If file doesn't exist, save defaults
         if not self.file_exists:
             self._logger.info("Configuration file not found, creating with defaults")
-            self._settings = self.DEFAULT_SETTINGS.copy()
+            # Reason: must be a deep copy. A shallow copy shares the nested
+            # section dicts with the class attribute, so the first fresh-install
+            # run mutates DEFAULT_SETTINGS itself (e.g. complete_setup() sets
+            # setup.completed = True on the class default). Every later
+            # "restore the defaults" then restores the polluted values —
+            # reset_setup() became a silent no-op on brand-new nodes.
+            self._settings = copy.deepcopy(self.DEFAULT_SETTINGS)
             self.save()
             return self._settings
 
@@ -467,6 +577,10 @@ class EthoscopeConfiguration:
             self.add_section(section)
 
         self._settings[section].update(obj)
+        # Reason: persist like every other mutator (update_custom, add_user...).
+        # Without this the new keys lived only in memory; the round-trip test
+        # passed only because the shallow-copied defaults were being mutated too.
+        self.save()
         self._logger.info(
             f"Updated section '{section}' with new keys: {list(obj.keys())}"
         )
@@ -498,11 +612,29 @@ class EthoscopeConfiguration:
                 if key not in userdata and key not in ["created"]:
                     self._logger.warning(f"User '{name}' missing field: {key}")
 
+            # A user with an id is an update. A blank PIN there keeps the stored
+            # one; while authentication is on it is refused, as it would leave
+            # the user unable to log in.
+            is_update = bool(userdata.get("id"))
+            auth_on = is_auth_enabled(self._settings)
+            raw_pin = userdata.get("PIN")
+            pin = "" if raw_pin is None else str(raw_pin).strip()
+            if is_update:
+                pin_error = (
+                    PIN_REQUIRED_MESSAGE
+                    if auth_on and "PIN" in userdata and not pin
+                    else None
+                )
+            else:
+                pin_error = check_new_pin(pin, auth_on)
+            if pin_error:
+                return {"result": "error", "message": pin_error}
+
             # Map configuration fields to database fields
             db_user_data = {
                 "username": userdata["name"],
                 "fullname": userdata.get("fullname", ""),
-                "pin": str(userdata.get("PIN", "")),
+                "pin": pin,
                 "email": userdata.get("email", ""),
                 "telephone": userdata.get("telephone", ""),
                 "labname": userdata.get("group", ""),
@@ -514,7 +646,7 @@ class EthoscopeConfiguration:
             db = ExperimentalDB()
 
             # Check if this is an update (user has id field) or a new user
-            if "id" in userdata and userdata["id"]:
+            if is_update:
                 # Update existing user
                 user_id = userdata["id"]
                 # Remove fields that shouldn't be updated
@@ -523,6 +655,8 @@ class EthoscopeConfiguration:
                     for k, v in db_user_data.items()
                     if k != "username" and k != "created"
                 }
+                if not pin:
+                    update_data.pop("pin")
                 result = db.updateUser(user_id=user_id, **update_data)
 
                 if result >= 0:
@@ -668,7 +802,10 @@ class EthoscopeConfiguration:
         """
         Update an existing sensor in configuration.
 
-        Handles name changes by re-keying the entry.
+        Handles name changes by re-keying the entry. Behaves as an upsert: if
+        the sensor was only discovered on the network (transmitting data but not
+        yet saved to the config file), editing it persists it for the first time
+        instead of failing.
 
         Args:
             original_name: Current sensor name (used as key)
@@ -678,18 +815,17 @@ class EthoscopeConfiguration:
             Result dictionary with success/failure status
 
         Raises:
-            ValueError: If sensor not found or data is invalid
+            ValueError: If sensor data is invalid
         """
         sensors = self._settings.get("sensors", {})
-        if original_name not in sensors:
-            raise ValueError(f"Sensor '{original_name}' not found")
 
         new_name = sensordata.get("name", original_name)
 
         try:
-            # If name changed, remove old key
+            # If name changed, drop the old key (only present for configured
+            # sensors; discovered-only sensors won't have one yet).
             if new_name != original_name:
-                del sensors[original_name]
+                sensors.pop(original_name, None)
 
             sensors[new_name] = sensordata
             self._settings["sensors"] = sensors
@@ -938,7 +1074,7 @@ class EthoscopeConfiguration:
             step: Name of the completed step
         """
         if "setup" not in self._settings:
-            self._settings["setup"] = self.DEFAULT_SETTINGS["setup"].copy()
+            self._settings["setup"] = copy.deepcopy(self.DEFAULT_SETTINGS["setup"])
 
         steps_completed = self._settings["setup"].get("steps_completed", [])
         if step not in steps_completed:
@@ -959,7 +1095,7 @@ class EthoscopeConfiguration:
         Mark the entire setup process as completed.
         """
         if "setup" not in self._settings:
-            self._settings["setup"] = self.DEFAULT_SETTINGS["setup"].copy()
+            self._settings["setup"] = copy.deepcopy(self.DEFAULT_SETTINGS["setup"])
 
         self._settings["setup"]["completed"] = True
         self._settings["setup"]["setup_completed"] = datetime.datetime.now().isoformat()
@@ -971,7 +1107,7 @@ class EthoscopeConfiguration:
         """
         Reset setup status (for testing or re-setup).
         """
-        self._settings["setup"] = self.DEFAULT_SETTINGS["setup"].copy()
+        self._settings["setup"] = copy.deepcopy(self.DEFAULT_SETTINGS["setup"])
         self.save()
         self._logger.info("Setup status reset")
 
@@ -1112,8 +1248,17 @@ class EthoscopeConfiguration:
             Updated authentication configuration
 
         Raises:
-            ValueError: If configuration data is invalid
+            ValueError: If configuration data is invalid, or if it turns
+                authentication on while no active administrator has a PIN.
         """
+        # Reason: every path that switches authentication on comes through here,
+        # so this is where a lock-out is refused, before anything is written.
+        if config_data.get("enabled"):
+            from ethoscope_node.utils.etho_db import ExperimentalDB
+
+            if not ExperimentalDB().has_admin_with_pin():
+                raise ValueError(ADMIN_PIN_REQUIRED_MESSAGE)
+
         if "authentication" not in self._settings:
             self._settings["authentication"] = self.DEFAULT_SETTINGS[
                 "authentication"
@@ -1340,12 +1485,53 @@ class EthoscopeConfiguration:
         return self.get_temperature_alert_config()
 
 
+def _replace_ssh_config_block(content: str, block: str) -> str:
+    """
+    Swap the ethoscope stanza in an ssh_config for a freshly generated one.
+
+    Blocks written before SSH_CONFIG_END_MARKER existed have no terminator, so
+    such a stanza is taken to run from the marker through its ``Host`` line and
+    the indented keywords under it - the shape this function has always
+    written. Whatever follows, blank line included, is left untouched.
+
+    Args:
+        content (str): Current contents of the ssh_config file.
+        block (str): The replacement stanza, markers included.
+
+    Returns:
+        str: The file contents with the stanza replaced.
+    """
+    lines = content.splitlines(keepends=True)
+    start = next(
+        (i for i, line in enumerate(lines) if line.strip() == SSH_CONFIG_MARKER), None
+    )
+    if start is None:
+        return content
+
+    end = start + 1
+    while end < len(lines):
+        line = lines[end]
+        if line.strip() == SSH_CONFIG_END_MARKER:
+            end += 1
+            break
+        # The Host line right after the marker, then its indented body.
+        if end == start + 1 or line[0] in " \t":
+            end += 1
+            continue
+        break
+
+    return "".join(lines[:start]) + block.lstrip("\n") + "".join(lines[end:])
+
+
 def _setup_system_ssh_config(private_key_path: str) -> None:
     """
     Set up system-wide SSH configuration for ethoscope connections.
 
     Creates or updates /etc/ssh/ssh_config with ethoscope-specific settings
-    that apply to all users on the system.
+    that apply to all users on the system. An existing ethoscope stanza is
+    rewritten whenever it no longer matches: leaving a stale one alone is how a
+    node kept advertising a key path that a later release had moved, and every
+    ssh to a device then failed with "no such identity".
 
     Args:
         private_key_path: Path to the private key file
@@ -1361,7 +1547,7 @@ def _setup_system_ssh_config(private_key_path: str) -> None:
 
     # Configuration block to add
     config_block = f"""
-# Ethoscope SSH configuration
+{SSH_CONFIG_MARKER}
 Host {ip_pattern} ethoscope*
      User ethoscope
      StrictHostKeyChecking no
@@ -1370,19 +1556,24 @@ Host {ip_pattern} ethoscope*
      ConnectTimeout 10
      ServerAliveInterval 30
      ServerAliveCountMax 3
+{SSH_CONFIG_END_MARKER}
 """
 
     try:
-        # Check if configuration already exists
+        content = ""
         if os.path.exists(ssh_config_path):
             with open(ssh_config_path) as f:
                 content = f.read()
 
-            # If ethoscope config already exists, skip
-            if "# Ethoscope SSH configuration" in content:
-                logger.info("System SSH config for ethoscopes already exists")
+        if SSH_CONFIG_MARKER in content:
+            updated = _replace_ssh_config_block(content, config_block)
+            if updated == content:
+                logger.info("System SSH config for ethoscopes is up to date")
                 return
-
+            with open(ssh_config_path, "w") as f:
+                f.write(updated)
+            logger.info(f"Refreshed ethoscope SSH config in {ssh_config_path}")
+        elif content:
             # Append to existing config
             with open(ssh_config_path, "a") as f:
                 f.write(config_block)
@@ -1404,7 +1595,108 @@ Host {ip_pattern} ethoscope*
         logger.error(f"Failed to setup system SSH config: {e}")
 
 
-def ensure_ssh_keys(keys_dir: str = "/etc/ethoscope/keys") -> tuple[str, str]:
+def _resolve_ssh_key_group() -> str:
+    """
+    Name of the group that owns the node's SSH key material.
+
+    Returns:
+        str: ``$ETHOSCOPE_SSH_KEY_GROUP`` when set, else ``DEFAULT_SSH_KEY_GROUP``.
+    """
+    return os.environ.get("ETHOSCOPE_SSH_KEY_GROUP") or DEFAULT_SSH_KEY_GROUP
+
+
+def _apply_ssh_key_permissions(
+    keys_path: Path, private_key_path: Path, public_key_path: Path
+) -> None:
+    """
+    Apply the standard permissions to the key directory and key pair.
+
+    The private key is owner-only (OpenSSH refuses to load it otherwise); the
+    directory and public key are group-accessible. Ownership is only ever
+    changed for the *group*: the user half is left alone because the keys are
+    legitimately owned by whichever account runs the node, which differs
+    between installations.
+
+    Args:
+        keys_path (Path): Directory holding the key pair.
+        private_key_path (Path): The private key.
+        public_key_path (Path): The public key.
+    """
+    logger = logging.getLogger(__name__)
+
+    os.chmod(keys_path, SSH_KEYS_DIR_MODE)
+    if private_key_path.exists():
+        os.chmod(private_key_path, SSH_PRIVATE_KEY_MODE)
+    if public_key_path.exists():
+        os.chmod(public_key_path, SSH_PUBLIC_KEY_MODE)
+
+    group = _resolve_ssh_key_group()
+    try:
+        gid = grp.getgrnam(group).gr_gid
+    except KeyError:
+        # Not fatal: the modes above are still applied, the directory and the
+        # public key simply stay owner-only. Say what to do about it rather
+        # than leaving the admin to work it out from a permission denied.
+        logger.warning(
+            f"Group '{group}' does not exist, so {keys_path} and "
+            f"{public_key_path} stay accessible to their owner only. Create it "
+            f"and add the accounts that need them "
+            f"(groupadd {group}; usermod -aG {group} <user>), or point "
+            f"ETHOSCOPE_SSH_KEY_GROUP at an existing group."
+        )
+        return
+
+    for target in (keys_path, private_key_path, public_key_path):
+        if not target.exists():
+            continue
+        try:
+            os.chown(target, -1, gid)
+        except PermissionError:
+            # Changing group needs root, or ownership plus membership of the
+            # target group. Worth saying once, not worth failing over.
+            logger.warning(
+                f"Not permitted to set group '{group}' on {target}; "
+                f"leaving its current group in place."
+            )
+
+
+def get_ssh_key_paths(keys_dir: str | None = None) -> tuple[str, str]:
+    """
+    Return the node's SSH key paths, creating the pair only if it is missing.
+
+    This is the accessor for callers that just need somewhere to point
+    ``ssh -i``. It deliberately does NOT re-assert permissions: the backup loop
+    and the device scanner call it every few minutes, and having them rewrite
+    the modes each time meant any deliberate local change was silently undone
+    within minutes.
+
+    Args:
+        keys_dir: Directory holding the key pair. Defaults to the ``keys``
+            subdirectory of the active configuration directory
+            (``{ETHOSCOPE_DATA}/config/keys``).
+
+    Returns:
+        Tuple of (private_key_path, public_key_path)
+
+    Raises:
+        ConfigurationError: If the keys are absent and cannot be generated.
+    """
+    if keys_dir is None:
+        keys_dir = os.path.join(resolve_config_dir(), "keys")
+
+    keys_path = Path(keys_dir)
+    private_key_path = keys_path / "id_rsa"
+    public_key_path = keys_path / "id_rsa.pub"
+
+    if private_key_path.exists() and public_key_path.exists():
+        return str(private_key_path), str(public_key_path)
+
+    # Nothing to hand out yet - fall through to the full setup, which creates
+    # the pair and sets it up properly.
+    return ensure_ssh_keys(keys_dir)
+
+
+def ensure_ssh_keys(keys_dir: str | None = None) -> tuple[str, str]:
     """
     Ensure SSH keys exist for ethoscope node authentication.
 
@@ -1412,7 +1704,10 @@ def ensure_ssh_keys(keys_dir: str = "/etc/ethoscope/keys") -> tuple[str, str]:
     and returns paths to the private and public keys.
 
     Args:
-        keys_dir: Directory to store SSH keys
+        keys_dir: Directory to store SSH keys. When omitted, defaults to the
+            ``keys`` subdirectory of the active configuration directory
+            (e.g. ``{ETHOSCOPE_DATA}/config/keys``) so that all callers —
+            scanner, server, and backup tools — resolve to the same location.
 
     Returns:
         Tuple of (private_key_path, public_key_path)
@@ -1422,13 +1717,16 @@ def ensure_ssh_keys(keys_dir: str = "/etc/ethoscope/keys") -> tuple[str, str]:
     """
     logger = logging.getLogger(__name__)
 
+    # Reason: backup helpers call this without an explicit keys_dir. Resolving
+    # from the config dir keeps them aligned with the scanner/server, which
+    # install the key into {config_dir}/keys after the config move.
+    if keys_dir is None:
+        keys_dir = os.path.join(resolve_config_dir(), "keys")
+
     try:
         # Ensure keys directory exists
         keys_path = Path(keys_dir)
         keys_path.mkdir(parents=True, exist_ok=True)
-
-        # Set directory permissions to 700 (drwx------)
-        os.chmod(keys_path, 0o700)
         logger.debug(f"Created/verified SSH keys directory: {keys_path}")
 
         # Define key file paths
@@ -1438,9 +1736,12 @@ def ensure_ssh_keys(keys_dir: str = "/etc/ethoscope/keys") -> tuple[str, str]:
         # Check if keys already exist
         if private_key_path.exists() and public_key_path.exists():
             logger.info(f"SSH keys already exist at {keys_dir}")
-            # Verify permissions
-            os.chmod(private_key_path, 0o600)
-            os.chmod(public_key_path, 0o644)
+            # Re-assert the permissions. This is what repairs a node whose key
+            # was left group-readable by an earlier release - ssh rejects such a
+            # key outright - the modes being corrected the next time the server
+            # starts. Callers that only want the paths use get_ssh_key_paths(),
+            # which leaves them alone.
+            _apply_ssh_key_permissions(keys_path, private_key_path, public_key_path)
             return str(private_key_path), str(public_key_path)
 
         # Generate new SSH key pair
@@ -1477,12 +1778,11 @@ def ensure_ssh_keys(keys_dir: str = "/etc/ethoscope/keys") -> tuple[str, str]:
         logger.debug(f"ssh-keygen output: {result.stdout}")
 
         # Set proper permissions
-        os.chmod(private_key_path, 0o600)  # -rw-------
-        os.chmod(public_key_path, 0o644)  # -rw-r--r--
+        _apply_ssh_key_permissions(keys_path, private_key_path, public_key_path)
 
         logger.info("Set proper permissions on SSH keys")
-        logger.info(f"Private key: {private_key_path} (600)")
-        logger.info(f"Public key: {public_key_path} (644)")
+        logger.info(f"Private key: {private_key_path} ({oct(SSH_PRIVATE_KEY_MODE)})")
+        logger.info(f"Public key: {public_key_path} ({oct(SSH_PUBLIC_KEY_MODE)})")
 
         # Set up system-wide SSH configuration for ethoscopes
         _setup_system_ssh_config(str(private_key_path))

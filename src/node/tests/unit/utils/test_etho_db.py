@@ -311,11 +311,12 @@ class TestUserCRUD:
 
         assert result == -1
 
-    def test_add_user_without_email(self, test_db):
-        """Test adding user without email fails."""
-        result = test_db.addUser(username="testuser", email="")
+    def test_add_users_without_email(self, test_db):
+        """Users without email are added (old nodes' users have none), several of them."""
+        assert test_db.addUser(username="first", email="") > 0
+        assert test_db.addUser(username="second", email="") > 0
 
-        assert result == -1
+        assert test_db.getUserByName("second", asdict=True)["email"] == ""
 
     def test_add_duplicate_username(self, populated_db):
         """Test adding user with duplicate username fails."""
@@ -614,6 +615,201 @@ class TestIncubatorCRUD:
         inc = populated_db.getIncubatorByName("Incubator_01", asdict=True)
         assert inc["light_cycle_anchor"] is None
 
+    def test_incubator_has_hostname_column(self, test_db):
+        """Newly created incubators table includes the hostname binding column."""
+        import sqlite3
+
+        conn = sqlite3.connect(test_db._db_name)
+        cursor = conn.cursor()
+        cursor.execute(f"PRAGMA table_info({test_db._incubators_table_name})")
+        cols = {row[1] for row in cursor.fetchall()}
+        conn.close()
+
+        assert "hostname" in cols
+
+    def test_add_incubator_with_hostname(self, test_db):
+        """Hostname round-trips through addIncubator and defaults to None."""
+        assert test_db.addIncubator(name="Bound_box", hostname="incubator-7") > 0
+        assert test_db.addIncubator(name="Unbound_box") > 0
+
+        bound = test_db.getIncubatorByName("Bound_box", asdict=True)
+        unbound = test_db.getIncubatorByName("Unbound_box", asdict=True)
+        assert bound["hostname"] == "incubator-7"
+        assert unbound["hostname"] is None
+
+    def test_update_incubator_bind_and_unbind_hostname(self, populated_db):
+        """updateIncubator can set and clear (None) the hostname."""
+        assert (
+            populated_db.updateIncubator(name="Incubator_01", hostname="incubator-3")
+            >= 0
+        )
+        inc = populated_db.getIncubatorByName("Incubator_01", asdict=True)
+        assert inc["hostname"] == "incubator-3"
+
+        assert populated_db.updateIncubator(name="Incubator_01", hostname=None) >= 0
+        inc = populated_db.getIncubatorByName("Incubator_01", asdict=True)
+        assert inc["hostname"] is None
+
+    def test_incubator_has_fade_and_max_light_columns(self, test_db):
+        """Newly created incubators table includes the Phase-2 columns."""
+        import sqlite3
+
+        conn = sqlite3.connect(test_db._db_name)
+        cursor = conn.cursor()
+        cursor.execute(f"PRAGMA table_info({test_db._incubators_table_name})")
+        cols = {row[1] for row in cursor.fetchall()}
+        conn.close()
+
+        assert "fade_in_seconds" in cols
+        assert "fade_out_seconds" in cols
+        assert "max_light" in cols
+
+    def test_add_incubator_with_fade_round_trips(self, test_db):
+        """fade and max_light fields round-trip through addIncubator."""
+        assert (
+            test_db.addIncubator(
+                name="Fady",
+                fade_in_seconds=30,
+                fade_out_seconds=60,
+                max_light=75,
+            )
+            > 0
+        )
+        rec = test_db.getIncubatorByName("Fady", asdict=True)
+        assert rec["fade_in_seconds"] == 30
+        assert rec["fade_out_seconds"] == 60
+        assert rec["max_light"] == 75
+
+    def test_add_incubator_defaults_for_fade(self, test_db):
+        """Omitting fade fields uses sensible defaults (1s, 1s, 100%)."""
+        assert test_db.addIncubator(name="Default") > 0
+        rec = test_db.getIncubatorByName("Default", asdict=True)
+        assert rec["fade_in_seconds"] == 1
+        assert rec["fade_out_seconds"] == 1
+        assert rec["max_light"] == 100
+
+    def test_update_incubator_fade_fields(self, populated_db):
+        """updateIncubator accepts the new int fields via the whitelist."""
+        assert (
+            populated_db.updateIncubator(
+                name="Incubator_01",
+                fade_in_seconds=45,
+                fade_out_seconds=10,
+                max_light=50,
+            )
+            >= 0
+        )
+        rec = populated_db.getIncubatorByName("Incubator_01", asdict=True)
+        assert rec["fade_in_seconds"] == 45
+        assert rec["fade_out_seconds"] == 10
+        assert rec["max_light"] == 50
+
+    def test_incubator_has_type_and_set_temp_columns(self, test_db):
+        """Newly created incubators table includes the category + setpoint columns."""
+        import sqlite3
+
+        conn = sqlite3.connect(test_db._db_name)
+        cursor = conn.cursor()
+        cursor.execute(f"PRAGMA table_info({test_db._incubators_table_name})")
+        cols = {row[1] for row in cursor.fetchall()}
+        conn.close()
+
+        assert "type" in cols
+        assert "set_temp" in cols
+
+    def test_add_incubator_defaults_to_normal_no_setpoint(self, test_db):
+        """Expected use: omitting category/setpoint defaults to 'normal' / NULL."""
+        assert test_db.addIncubator(name="Plain_box") > 0
+        rec = test_db.getIncubatorByName("Plain_box", asdict=True)
+        assert rec["type"] == "normal"
+        assert rec["set_temp"] is None
+
+    def test_add_smart_incubator_with_setpoint_round_trips(self, test_db):
+        """A smart incubator persists its category and temperature setpoint."""
+        assert test_db.addIncubator(name="Smart_box", type="smart", set_temp=23.5) > 0
+        rec = test_db.getIncubatorByName("Smart_box", asdict=True)
+        assert rec["type"] == "smart"
+        assert rec["set_temp"] == 23.5
+
+    def test_add_virtual_incubator(self, test_db):
+        """Virtual (shoe-box) category round-trips and carries no setpoint."""
+        assert test_db.addIncubator(name="Shoebox", type="virtual") > 0
+        rec = test_db.getIncubatorByName("Shoebox", asdict=True)
+        assert rec["type"] == "virtual"
+        assert rec["set_temp"] is None
+
+    def test_add_incubator_invalid_type_falls_back_to_normal(self, test_db):
+        """Failure case: an unknown category is coerced to 'normal'."""
+        assert test_db.addIncubator(name="Weird_box", type="bogus") > 0
+        rec = test_db.getIncubatorByName("Weird_box", asdict=True)
+        assert rec["type"] == "normal"
+
+    def test_rename_incubator_by_id(self, populated_db):
+        """Renaming: with an id lookup, `name` is written as the new value."""
+        rec = populated_db.getIncubatorByName("Incubator_01", asdict=True)
+        result = populated_db.updateIncubator(
+            incubator_id=rec["id"], name="Renamed_box", location="Room Z"
+        )
+        assert result >= 0
+        # Old name is gone, new name carries the other edits.
+        assert populated_db.getIncubatorByName("Incubator_01", asdict=True) == {}
+        renamed = populated_db.getIncubatorByName("Renamed_box", asdict=True)
+        assert renamed["name"] == "Renamed_box"
+        assert renamed["location"] == "Room Z"
+
+    def test_update_by_name_only_still_uses_name_as_lookup(self, populated_db):
+        """Without an id, `name` remains the lookup key (no accidental rename)."""
+        result = populated_db.updateIncubator(name="Incubator_01", location="Room Q")
+        assert result >= 0
+        rec = populated_db.getIncubatorByName("Incubator_01", asdict=True)
+        assert rec["name"] == "Incubator_01"
+        assert rec["location"] == "Room Q"
+
+    def test_update_incubator_type_and_set_temp(self, populated_db):
+        """updateIncubator can change category and set/clear the setpoint."""
+        assert (
+            populated_db.updateIncubator(
+                name="Incubator_01", type="smart", set_temp=20.0
+            )
+            >= 0
+        )
+        rec = populated_db.getIncubatorByName("Incubator_01", asdict=True)
+        assert rec["type"] == "smart"
+        assert rec["set_temp"] == 20.0
+
+        # Edge case: clearing the setpoint with None returns it to NULL.
+        assert populated_db.updateIncubator(name="Incubator_01", set_temp=None) >= 0
+        rec = populated_db.getIncubatorByName("Incubator_01", asdict=True)
+        assert rec["set_temp"] is None
+
+    def test_add_virtual_incubator_defaults_to_the_room(self, test_db):
+        """A shoe box with no stated parent is recorded as standing in the room."""
+        assert test_db.addIncubator(name="Shoe_box", type="virtual") > 0
+        rec = test_db.getIncubatorByName("Shoe_box", asdict=True)
+        assert rec["parent"] == "Room"
+
+    def test_add_virtual_incubator_inside_another(self, test_db):
+        """Expected use: the box declares the incubator it sits inside."""
+        test_db.addIncubator(name="Big_box", location="Room C")
+        assert (
+            test_db.addIncubator(name="Shoe_box", type="virtual", parent="Big_box") > 0
+        )
+        rec = test_db.getIncubatorByName("Shoe_box", asdict=True)
+        assert rec["parent"] == "Big_box"
+
+    def test_physical_incubator_stores_no_parent(self, test_db):
+        """Edge case: a parent handed to a non-virtual record is dropped."""
+        assert test_db.addIncubator(name="Big_box", parent="Somewhere") > 0
+        rec = test_db.getIncubatorByName("Big_box", asdict=True)
+        assert rec["parent"] == ""
+
+    def test_update_incubator_parent(self, test_db):
+        """The box can be moved between incubators after creation."""
+        test_db.addIncubator(name="Shoe_box", type="virtual")
+        assert test_db.updateIncubator(name="Shoe_box", parent="Big_box") >= 0
+        rec = test_db.getIncubatorByName("Shoe_box", asdict=True)
+        assert rec["parent"] == "Big_box"
+
 
 class TestDeviceManagement:
     """Test ethoscope device management."""
@@ -749,6 +945,67 @@ class TestRunOperations:
 
         run = populated_db.getRun("test_run_001", asdict=False)
         assert "Test problem message" in run[0]["problems"]
+
+    def test_last_known_location_is_the_newest_run(self, test_db):
+        """Expected use: an offline device is placed by where it last ran."""
+        test_db.addRun(
+            run_id="old_run",
+            ethoscope_name="ETHOSCOPE_001",
+            ethoscope_id="etho_001",
+            username="alice",
+            user_id=1,
+            location="Incubator_1A",
+        )
+        test_db.addRun(
+            run_id="new_run",
+            ethoscope_name="ETHOSCOPE_001",
+            ethoscope_id="etho_001",
+            username="bob",
+            user_id=2,
+            location="Incubator_4A",
+        )
+
+        locations = test_db.getLastKnownLocations()
+
+        assert locations["etho_001"]["location"] == "Incubator_4A"
+        assert locations["etho_001"]["run_id"] == "new_run"
+        assert locations["etho_001"]["user"] == "bob"
+        assert isinstance(locations["etho_001"]["since"], float)
+
+    def test_last_known_location_covers_each_device_once(self, test_db):
+        """Every device with a located run gets exactly one entry."""
+        for i, (device, location) in enumerate(
+            [("etho_001", "Incubator_1A"), ("etho_002", "Incubator_2A")]
+        ):
+            test_db.addRun(
+                run_id=f"run_{i}",
+                ethoscope_name=device.upper(),
+                ethoscope_id=device,
+                username="alice",
+                user_id=1,
+                location=location,
+            )
+
+        locations = test_db.getLastKnownLocations()
+
+        assert set(locations) == {"etho_001", "etho_002"}
+
+    def test_runs_without_a_location_are_ignored(self, test_db):
+        """Edge case: a run started with no incubator places nothing."""
+        test_db.addRun(
+            run_id="no_place",
+            ethoscope_name="ETHOSCOPE_009",
+            ethoscope_id="etho_009",
+            username="alice",
+            user_id=1,
+            location="   ",
+        )
+
+        assert test_db.getLastKnownLocations() == {}
+
+    def test_no_runs_at_all_returns_empty(self, test_db):
+        """Failure case: an empty runs table is not an error."""
+        assert test_db.getLastKnownLocations() == {}
 
 
 class TestAlertOperations:
@@ -1286,6 +1543,46 @@ class TestDatabaseMigrations:
             # Verify users were migrated
             users = db.getAllUsers()
             assert len(users) >= 2
+
+    def test_migrate_users_from_old_node_config(self, temp_config_dir):
+        """Users of a pre-2025 node configuration (no email, numeric PIN) are all imported."""
+        mock_config = Mock()
+        mock_config.content = {
+            "users": {
+                # The old default admin, as written by node code before mid-2025.
+                "admin": {
+                    "id": 1,
+                    "name": "admin",
+                    "fullname": "",
+                    "PIN": 9999,
+                    "email": "",
+                    "telephone": "",
+                    "group": "",
+                    "active": False,
+                    "isAdmin": True,
+                },
+                "alice": {
+                    "id": 2,
+                    "name": "alice",
+                    "fullname": "Alice Example",
+                    "PIN": 1234,
+                    "email": "",
+                    "telephone": "",
+                    "group": "",
+                    "active": True,
+                    "isAdmin": False,
+                },
+            }
+        }
+
+        with patch(
+            "ethoscope_node.utils.configuration.EthoscopeConfiguration"
+        ) as mock_config_class:
+            mock_config_class.return_value = mock_config
+            db = ExperimentalDB(config_dir=temp_config_dir)
+
+        assert db.getUserByName("alice", asdict=True)["active"] == 1
+        assert db.getUserByName("admin", asdict=True)["active"] == 0
 
     def test_migrate_users_from_config_skips_populated_db(self, populated_db):
         """Test that user migration is skipped if database already has users."""

@@ -3,6 +3,7 @@ import glob
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 from uuid import uuid4
@@ -13,6 +14,90 @@ import netifaces
 from ethoscope.utils.rpi_bad_power import powerChecker
 
 PERSISTENT_STATE = "/var/cache/ethoscope/persistent_state.pkl"
+
+# /etc/ethoscope is being retired. Settings a user can change live in the
+# configuration directory, and state that only describes the current boot lives
+# under /run, which is cleared on reboot and is where the light daemon already
+# keeps its socket and schedule.
+#
+# The node package resolves its config directory the same way, but the two
+# packages are deliberately independent, so this is duplicated rather than
+# imported. See "Package Independence Policy" in CLAUDE.md.
+LEGACY_CONFIG_DIR = "/etc/ethoscope"
+DEFAULT_DATA_DIR = "/ethoscope_data"
+RUNTIME_DIR = "/run/ethoscope"
+
+
+def resolve_data_dir(explicit=None):
+    """Root data directory: explicit -> $ETHOSCOPE_DATA_DIR -> the default."""
+    return explicit or os.environ.get("ETHOSCOPE_DATA_DIR") or DEFAULT_DATA_DIR
+
+
+def resolve_config_dir(explicit=None, data_dir=None):
+    """Configuration directory: explicit -> $ETHOSCOPE_CONFIG_DIR -> {data}/config."""
+    if explicit:
+        return explicit
+    return os.environ.get("ETHOSCOPE_CONFIG_DIR") or os.path.join(
+        resolve_data_dir(data_dir), "config"
+    )
+
+
+def config_path(name):
+    """Where a settings file should be written."""
+    return os.path.join(resolve_config_dir(), name)
+
+
+def readable_config_path(name):
+    """Where a settings file should be read from.
+
+    Prefers the configuration directory and falls back to /etc/ethoscope, so a
+    device that has not been migrated keeps its gain and frame-rate settings
+    instead of silently reverting to defaults.
+    """
+    current = config_path(name)
+    if os.path.exists(current):
+        return current
+    legacy = os.path.join(LEGACY_CONFIG_DIR, name)
+    if os.path.exists(legacy):
+        return legacy
+    return current
+
+
+def runtime_path(name):
+    """Where state describing only the current boot belongs."""
+    return os.path.join(RUNTIME_DIR, name)
+
+
+# Where the detected camera model is cached. Defined here, and imported by the
+# camera code that writes it, because the two used to disagree: the writer used
+# /etc/picamera-version while the reader looked in /etc/ethoscope/, so the cache
+# was never read and detection always fell through to probing the filesystem.
+# It describes the camera attached to this boot, so it is runtime state.
+PICAMERA_VERSION_FILE = runtime_path("picamera-version")
+
+# Analogue gain applied when no gain file is present.
+#
+# Measured on a Pi 3 / imx219 bench (issue #222): image noise is linear in gain,
+# frame_noise = 0.523 + 0.0824 x gain (R^2 = 0.965, n = 22), and is independent
+# of frame rate and of illumination - so gain is the only lever for image noise
+# and every step costs about 0.08 grey levels.
+#
+# The floor is set by detection rather than by noise: at gain 1 the image is dim
+# enough that ROI target detection failed outright in one run, and it gave the
+# only unstable noise readings in the matrix. Gains 2-3 detected in every
+# condition tested, so 3 takes the lowest noise that still leaves margin - about
+# 18 % below the 5.0 most cards were shipped with.
+DEFAULT_CAMERA_GAIN = 3.0
+
+# Tracking frame-rate cap applied when no maxfps file is present.
+#
+# It is a CPU throttle, not an exposure control - since the exposure ceiling was
+# decoupled from it, image noise is independent of frame rate (#222). What it
+# does still determine is `dt`, and the movement statistic used for sleep scoring
+# is a per-frame displacement divided by `dt`, so runs at different caps are not
+# directly comparable. 5 matches what deployed cards were shipped with and is at
+# the limit of what a Pi 3 achieves in practice.
+DEFAULT_MAXFPS = 5
 
 
 def ensure_dir_exists(file_path):
@@ -513,10 +598,70 @@ def cpu_serial():
     return serial
 
 
+def _camera_cli():
+    """
+    Name of the libcamera "list the cameras" tool, or None when absent.
+
+    Raspberry Pi OS renamed the ``libcamera-*`` tools to ``rpicam-*`` in
+    Bookworm and dropped the old names entirely in Trixie, where only
+    ``rpicam-hello`` exists. The name used to be hardcoded to
+    ``libcamera-hello``, and because it was shelled out through ``os.popen()``
+    the breakage was invisible: the shell wrote "command not found" to stderr,
+    ``read()`` returned an empty string, the regex matched nothing, and the
+    caller concluded there was no camera. Look the binary up instead.
+
+    Returns:
+        str: The executable name to call, or None if neither is installed.
+    """
+    for name in ("rpicam-hello", "libcamera-hello"):
+        if shutil.which(name):
+            return name
+
+    logging.debug("Neither rpicam-hello nor libcamera-hello is installed")
+    return None
+
+
+def _detect_camera_via_libcamera_cli(timeout_s=2):
+    """
+    Ask the libcamera CLI which sensor is attached.
+
+    The slowest probe of the set - it starts the camera stack - so it is used
+    only as a fallback, after the filesystem checks.
+
+    Args:
+        timeout_s (int): Seconds to allow the tool before giving up.
+
+    Returns:
+        str: The sensor name (e.g. "imx219"), or None if it could not be read.
+    """
+    cli = _camera_cli()
+    if cli is None:
+        return None
+
+    try:
+        with os.popen(
+            f"timeout {timeout_s} {cli} --list-cameras --timeout 1000"
+        ) as cmd:
+            out_cmd = cmd.read()
+    except Exception as e:
+        logging.debug(f"Could not run {cli}: {e}")
+        return None
+
+    match = re.search(r"\d+ : (\w+)", out_cmd)
+    return match.group(1) if match else None
+
+
 def _detect_camera_via_i2c():
     """
-    Detect camera via I2C bus devices (Pi 4+ method).
-    Returns the sensor name if found, None otherwise.
+    Detect the camera from the sensor driver's I2C binding.
+
+    This is the primary method on any image where libcamera drives the camera:
+    ``camera_auto_detect=1`` loads the sensor overlay, which binds the driver
+    and publishes the sensor name under /sys/bus/i2c. That is now every Pi
+    model, not just Pi 4 - see hasPiCamera().
+
+    Returns:
+        str: The sensor name if found, None otherwise.
     """
     known_sensors = ["imx219", "ov5647", "imx477", "imx708"]
 
@@ -565,37 +710,32 @@ def _detect_camera_via_bcm2835_platform():
 
 def _legacy_camera_detection():
     """
-    Fallback to original camera detection methods when safe to do so.
+    Ask the GPU firmware whether it can see a camera.
+
+    Only ever answers on a legacy (MMAL) image: under KMS ``vcgencmd
+    get_camera`` reports detected=0 even when the camera works perfectly, so a
+    negative here means nothing on its own.
+
+    The model gate this used to carry has gone with the one in hasPiCamera():
+    it sent Pi 4 down a libcamera branch that now lives in
+    _detect_camera_via_libcamera_cli(), and it is the caller's job to decide
+    which probes to run.
+
+    Returns:
+        bool: True only if the firmware reports a supported, detected camera.
     """
     try:
-        if isMachinePI(2) or isMachinePI(3):
-            # Use vcgencmd if available
-            vcgencmd_possible_locations = ["/opt/vc/bin/vcgencmd", "/usr/bin/vcgencmd"]
-            vcgencmd = None
+        vcgencmd_possible_locations = ["/opt/vc/bin/vcgencmd", "/usr/bin/vcgencmd"]
 
-            for loc in vcgencmd_possible_locations:
-                if os.path.isfile(loc):
-                    vcgencmd = f"{loc} get_camera"
-                    break
-
-            if vcgencmd:
-                with os.popen(vcgencmd) as cmd:
+        for loc in vcgencmd_possible_locations:
+            if os.path.isfile(loc):
+                with os.popen(f"{loc} get_camera") as cmd:
                     out_cmd = cmd.read().strip()
-                if "detected=1" in out_cmd and "supported=1" in out_cmd:
-                    return True
+                return "detected=1" in out_cmd and "supported=1" in out_cmd
 
-        elif isMachinePI(4):
-            # Use libcamera-hello as fallback (may fail if camera in use)
-            with os.popen(
-                "timeout 3 libcamera-hello --list-cameras --timeout 2000"
-            ) as cmd:
-                out_cmd = cmd.read()
-            match = re.search(r"\d+ : (\w+)", out_cmd)
-            if match:
-                return True
+    except Exception as e:
+        logging.debug(f"vcgencmd camera probe failed: {e}")
 
-    except Exception:
-        pass
     return False
 
 
@@ -613,52 +753,83 @@ def hasPiCamera():
     if not isMachinePI():
         return False
 
-    if isMachinePI(2) or isMachinePI(3):
-        # Method 1: Check bcm2835-camera platform device (most reliable for Pi 2/3)
-        if _detect_camera_via_bcm2835_platform():
-            return True
+    # Reason: the probes used to be chosen by Pi model, on the assumption that
+    # Pi 2/3 ran the legacy MMAL firmware camera and Pi 4 ran libcamera. One
+    # image now boots every model on KMS + camera_auto_detect, so the model no
+    # longer tells you which stack is in play. Which probe can answer depends
+    # on the stack, not on the board, so run them all and let the first
+    # positive win. Ordered cheapest and most specific first; the CLI probe
+    # starts the camera stack, so it goes last.
+    #
+    # Measured on a Pi 3 Model B on the unified image (ETHOSCOPE_000): the
+    # model-keyed version still returned True there, via the bcm2835 platform
+    # device, so this is not repairing a fleet-wide false negative - it is
+    # removing a dispatch that had stopped meaning anything. What it does fix
+    # is a Pi 5, which matched no branch at all and returned False
+    # unconditionally, and a Pi 3/Pi 5 having no fallback behind the I2C probe.
+    #
+    # Note the bcm2835 probe is weak evidence: on that same Pi 3 the sysfs node
+    # exists because the bcm2835_v4l2 module is loaded, while vcgencmd reports
+    # supported=0 detected=0. It would answer True with the ribbon unplugged.
+    # It is kept for genuinely legacy cards and deliberately ordered after the
+    # two probes that need a real sensor, but it is why this function is more
+    # willing to say "yes" than "no". That bias is the right way round: a false
+    # negative reports "No camera hardware detected - video capabilities
+    # disabled" for a device that is tracking happily, and stamps that into
+    # every run's METADATA, whereas a false positive only costs a stale cache
+    # read and a harmless "run tracking once" message.
+    probes = (
+        ("I2C sensor binding", lambda: bool(_detect_camera_via_i2c())),
+        ("V4L2 subdevice", _detect_camera_via_v4l2_subdev),
+        ("bcm2835 platform device", _detect_camera_via_bcm2835_platform),
+        ("GPU firmware (vcgencmd)", _legacy_camera_detection),
+        ("libcamera CLI", lambda: bool(_detect_camera_via_libcamera_cli(timeout_s=3))),
+    )
 
-        # Method 2: Fallback to legacy vcgencmd method
-        return _legacy_camera_detection()
+    for name, probe in probes:
+        try:
+            if probe():
+                logging.debug(f"Camera detected via {name}")
+                return True
+        except Exception as e:
+            # A probe that cannot run is not evidence of absence.
+            logging.debug(f"Camera probe '{name}' could not run: {e}")
 
-    if isMachinePI(4):
-        # Method 1: Check I2C camera sensors (most reliable for Pi 4+)
-        if _detect_camera_via_i2c():
-            return True
-
-        # Method 2: Check V4L2 subdevices
-        if _detect_camera_via_v4l2_subdev():
-            return True
-
-        # Method 3: Fallback to legacy libcamera method
-        return _legacy_camera_detection()
-
+    logging.warning(
+        "No camera detected by any probe (I2C, V4L2, bcm2835, vcgencmd, "
+        "libcamera CLI). Video capabilities will be reported as unavailable."
+    )
     return False
 
 
 def _get_camera_sensor_info():
     """
-    Get camera sensor information from I2C devices (Pi 4+) or other sources.
-    Returns sensor name or None if not available.
+    Name the attached camera sensor.
+
+    Returns:
+        str: The sensor name (e.g. "imx219"), or None when it cannot be
+            determined - which callers must treat as a degraded state, since
+            the NoIR tuning file is chosen from this name and a run without it
+            is not comparable with a correctly tuned one (issue #222).
     """
-    # Try I2C sensor detection (Pi 4+)
     sensor_name = _detect_camera_via_i2c()
     if sensor_name:
         return sensor_name
 
-    # Try libcamera detection as fallback
-    try:
-        if isMachinePI(4):
-            with os.popen(
-                "timeout 2 libcamera-hello --list-cameras --timeout 1000"
-            ) as cmd:
-                out_cmd = cmd.read()
-            match = re.search(r"\d+ : (\w+)", out_cmd)
-            if match:
-                return match.group(1)
-    except Exception:
-        pass
+    # Reason: the fallback was gated on isMachinePI(4), an equality test, so it
+    # never ran on a Pi 3 or a Pi 5. In practice that changed nothing, because
+    # the I2C probe above was never gated and answers on every model - verified
+    # on a Pi 3 on the unified image. What it did mean is that no model had a
+    # working second method, since this one named libcamera-hello, which does
+    # not exist on Trixie. Nothing about reading a sensor name is Pi 4 specific.
+    sensor_name = _detect_camera_via_libcamera_cli()
+    if sensor_name:
+        return sensor_name
 
+    logging.warning(
+        "Could not determine the camera sensor from either the I2C binding or "
+        "the libcamera CLI; the NoIR tuning file cannot be resolved without it."
+    )
     return None
 
 
@@ -691,7 +862,7 @@ def getPiCameraVersion():
         "imx708": "Camera Module 3",
     }
 
-    picamera_info_file = "/etc/ethoscope/picamera-version"
+    picamera_info_file = PICAMERA_VERSION_FILE
 
     if hasPiCamera():
         try:
@@ -758,7 +929,7 @@ def isExperimental(new_value=None):
     if new_value is None and not isMachinePI():
         return True
 
-    filename = "/etc/ethoscope/isexperimental"
+    filename = readable_config_path("isexperimental")
     current_value = os.path.exists(filename)
 
     if new_value is None:
@@ -948,6 +1119,36 @@ def get_SD_CARD_NAME():
         return "N/A"
 
 
+# How long a used-space reading stays good for. df sits on the status-poll path,
+# hit every few seconds per device, so the control threads cache it this long. A
+# minute is far fresher than the previous behaviour, which was to read it once at
+# construction and never again.
+USED_SPACE_TTL_S = 60
+
+
+def used_space_percent(folder=""):
+    """
+    Percentage of the partition holding a folder that is in use.
+
+    Args:
+        folder (str): A path on the partition of interest.
+
+    Returns:
+        str | None: The percentage without its ``%`` (e.g. ``"67"``), or None when
+        df could not be read.
+
+    Reason: :func:`get_partition_info` returns None on failure, and its callers
+    used to subscript that None straight away — a df that misbehaves would take
+    the control thread down with a TypeError at construction.
+    """
+    info = get_partition_info(folder)
+    try:
+        return str(info["Use%"]).replace("%", "")
+    except (TypeError, KeyError, IndexError):
+        logging.warning("Could not read the used space for %s", folder or "/")
+        return None
+
+
 def get_partition_info(folder=""):
     """
     Returns information about the mounted partitions. If a folder is specified,
@@ -987,46 +1188,6 @@ def set_datetime(time_on_node):
     )  # 26 Jun 2020 15:04:25
 
     try:
-        with os.popen(cmd, "r") as c:
-            c.read()
-
-        return True
-
-    except Exception:
-        return False
-
-
-def SQL_dump(
-    database_name=None,
-    credentials=None,
-    output_dir="/ethoscope_data/backup",
-    outputfile=None,
-):
-    """
-    Creates a SQL dump of the specified database
-    """
-
-    if credentials is None:
-        credentials = {"username": "ethoscope", "password": "ethoscope"}
-    if database_name is None:
-        database_name = get_machine_name() + "_db"
-
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
-
-    if outputfile is None:
-        formatted_time = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        outputfile = f"{database_name}_{formatted_time}.sql"
-
-    fullpath = os.path.join(output_dir, outputfile)
-
-    cmd = "mysqldump -alv --compatible=ansi --skip-extended-insert --compact --user={} --password={} {} > {}".format(
-        credentials["username"], credentials["password"], database_name, fullpath
-    )
-
-    try:
-        # Exporting the database can take some time
-        # I am not really sure if there is a way to get a real time feedback of the process
         with os.popen(cmd, "r") as c:
             c.read()
 
@@ -1283,6 +1444,78 @@ def manage_disk_space(ethoscope_dir, threshold_percent=85, max_age_days=60):
         return {"status": "error", "details": error_msg}
 
 
+def _unallocated_bytes_after_root():
+    """Unallocated bytes on the disk immediately after the root partition.
+
+    This is the correct signal for whether the root filesystem can still grow.
+    The root partition can already carry gigabytes of *free space* and yet leave
+    most of a large medium unallocated (e.g. a 29 GB image partition flashed onto
+    a 120 GB SSD, or a 64 GB SD card). Measuring free space inside the filesystem
+    misses that entirely, which is why expansion used to be skipped on any medium
+    larger than the image partition.
+
+    Returns:
+        int: unallocated bytes following the root partition, or 0 if the root
+        partition is not the last one on its disk (growing it would be unsafe)
+        or the layout cannot be determined.
+    """
+    try:
+        root_part = subprocess.run(
+            ["findmnt", "/", "-o", "source", "-n"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()  # e.g. /dev/sda2 or /dev/mmcblk0p2 or /dev/nvme0n1p2
+        if not root_part:
+            return 0
+
+        part_kname = os.path.basename(root_part)  # sda2 / mmcblk0p2 / nvme0n1p2
+        disk = (
+            subprocess.run(
+                ["lsblk", "-no", "pkname", root_part],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            .stdout.strip()
+            .splitlines()
+        )
+        disk = disk[0].strip() if disk else ""
+        if not disk:
+            return 0
+
+        # Every partition appears as a sub-directory of its disk in sysfs
+        # (/sys/class/block/<disk>/<part>/). These fields are always in 512-byte
+        # sectors, regardless of the physical sector size.
+        diskdir = f"/sys/class/block/{disk}"
+
+        def _read_int(path):
+            with open(path) as fh:
+                return int(fh.read())
+
+        disk_sectors = _read_int(f"{diskdir}/size")
+        part_start = _read_int(f"{diskdir}/{part_kname}/start")
+        part_sectors = _read_int(f"{diskdir}/{part_kname}/size")
+        part_end = part_start + part_sectors
+
+        # Only safe to grow the root partition if it is the LAST one: no sibling
+        # partition may begin or extend beyond its end.
+        for entry in os.listdir(diskdir):
+            if entry == part_kname or not os.path.exists(f"{diskdir}/{entry}/start"):
+                continue
+            if (
+                _read_int(f"{diskdir}/{entry}/start")
+                + _read_int(f"{diskdir}/{entry}/size")
+                > part_end
+            ):
+                return 0  # a partition lies beyond root -> root is not last
+
+        return max(0, disk_sectors - part_end) * 512
+    except Exception as e:
+        logging.error(f"Could not determine unallocated space after root: {e}")
+        return 0
+
+
 def expand_rootfs():
     """
     Execute raspi-config --expand-rootfs if the system supports it and there is room for expansion.
@@ -1314,40 +1547,25 @@ def expand_rootfs():
             result["message"] = "raspi-config not found or not executable"
             return result
 
-        # Check current partition info to see if expansion is needed
-        partition_info = get_partition_info("/")
-        if not partition_info:
-            result["message"] = "Cannot get root partition information"
-            return result
-
-        # Get available space on root partition
-        available_str = partition_info.get("Avail", "0")
-        if available_str.endswith("G"):
-            available_gb = float(available_str[:-1])
-        elif available_str.endswith("M"):
-            available_gb = float(available_str[:-1]) / 1024
-        else:
-            available_gb = 0
-
-        # Check if there's already plenty of space (>1GB available)
-        if available_gb > 1.0:
+        # Expansion is needed only when the root partition does not already fill
+        # its disk — i.e. there is unallocated space AFTER it. Checking free space
+        # *inside* the filesystem (the previous heuristic) is wrong: a large image
+        # partition can carry gigabytes of free space yet still leave most of a big
+        # card/SSD unallocated, so it silently skipped expansion on any medium
+        # larger than the image partition (a big SD card just as much as an SSD).
+        unallocated = _unallocated_bytes_after_root()
+        if unallocated < 1 * 1024**3:  # < 1 GiB unallocated -> already fills disk
             result["message"] = (
-                f"Root partition has {available_gb:.1f}GB available - expansion not needed"
+                f"Root partition already fills its disk "
+                f"({unallocated / 1024**3:.2f}GB unallocated) - expansion not needed"
             )
             result["success"] = True
             return result
 
-        # Check if we can detect an unexpanded partition
-        # This is a simple check - if the root filesystem doesn't fill the SD card
         try:
-            with os.popen('lsblk -ln -o NAME,SIZE,MOUNTPOINT | grep "/$"') as cmd:
-                root_info = cmd.read().strip()
-
-            if not root_info:
-                result["message"] = "Cannot detect root partition layout"
-                return result
-
-            # Execute raspi-config --expand-rootfs
+            # raspi-config re-detects the root device itself (findmnt/lsblk) and
+            # handles SD cards, USB SSDs and NVMe alike; it grows the partition now
+            # and schedules the filesystem resize for the next boot.
             expand_cmd = f"{raspi_config_path} --expand-rootfs"
 
             with os.popen(expand_cmd) as cmd:
@@ -1378,45 +1596,142 @@ def expand_rootfs():
     return result
 
 
-def get_noir_setting(path="/etc/ethoscope/use_noir_tuning"):
+# libcamera ships its sensor tuning files in a pipeline-specific directory:
+# "pisp" for the Pi 5's ISP, "vc4" for every earlier model. picamera2's own
+# load_tuning_file() only searches vc4, which is why the path is resolved here.
+#
+# Both directories are installed on a Pi 3, each holding a file of the same name,
+# so "first one that exists" picks the wrong pipeline. The directory must be
+# chosen by Pi generation instead, which is what _tuning_dirs_for_this_pi does.
+_LIBCAMERA_PIPELINE_DIRS = {
+    "pisp": (
+        "/usr/share/libcamera/ipa/rpi/pisp",
+        "/usr/local/share/libcamera/ipa/rpi/pisp",
+    ),
+    "vc4": (
+        "/usr/share/libcamera/ipa/rpi/vc4",
+        "/usr/local/share/libcamera/ipa/rpi/vc4",
+    ),
+}
+
+# The Pi generation from which libcamera uses the pisp pipeline.
+_FIRST_PISP_MODEL = 5
+
+
+def _tuning_dirs_for_this_pi(model_number=None):
     """
-    Reads the NoIR tuning setting for cameras with IR pass-through filters.
+    Tuning directories to search, most appropriate pipeline first.
+
+    Args:
+        model_number (int): Raspberry Pi model number. Detected when omitted.
 
     Returns:
-        bool: True if NoIR tuning should be used, False otherwise
+        tuple: Directories in search order. The other pipeline is kept as a
+            fallback so an unusual layout still resolves something rather than
+            leaving the camera on default tuning.
+    """
+    if model_number is None:
+        try:
+            model_number = pi_version().get("model_number", 0)
+        except Exception:
+            model_number = 0
+
+    if model_number and model_number >= _FIRST_PISP_MODEL:
+        order = ("pisp", "vc4")
+    else:
+        # Pi 0-4, and the unknown case: vc4 is right for every deployed device.
+        order = ("vc4", "pisp")
+
+    return tuple(d for pipeline in order for d in _LIBCAMERA_PIPELINE_DIRS[pipeline])
+
+
+def get_camera_tuning_file(sensor=None, model_number=None):
+    """
+    Resolve the NoIR libcamera tuning file for the attached camera sensor.
+
+    An ethoscope cannot work without an IR pass-through (NoIR) camera, so NoIR
+    tuning is unconditional and is not a user setting. What *does* vary is the
+    sensor - ov5647 (PiNoIR 1), imx219 (PiNoIR 2), imx477 (HQ) and imx708
+    (Camera Module 3) each need their own file - and which pipeline directory
+    that file must come from, which depends on the Pi generation rather than on
+    which copy happens to be installed.
+
+    Args:
+        sensor (str): Sensor name such as "imx219". Detected automatically
+            when omitted.
+        model_number (int): Raspberry Pi model number. Detected when omitted.
+
+    Returns:
+        str: Absolute path to the NoIR tuning file, or None when the sensor
+            cannot be detected or no matching file is installed. Callers must
+            treat None as a degraded state and say so loudly - silently
+            falling back to the default (colour) tuning changes auto-exposure
+            behaviour with no trace in the data (see issue #222).
+    """
+    if sensor is None:
+        sensor = _get_camera_sensor_info()
+
+    if not sensor:
+        logging.warning("Could not detect the camera sensor; no tuning file resolved")
+        return None
+
+    directories = _tuning_dirs_for_this_pi(model_number)
+
+    filename = f"{sensor}_noir.json"
+    for directory in directories:
+        candidate = os.path.join(directory, filename)
+        if os.path.isfile(candidate):
+            return candidate
+
+    logging.warning(f"No NoIR tuning file '{filename}' found in any of {directories}")
+    return None
+
+
+# The frame grabber runs in its own process, so what it actually loaded cannot be
+# read back through the object. It records the outcome here, following the same
+# file-on-disk convention already used for the detected camera model.
+# Records which tuning libcamera loaded for the run in progress, so it is
+# runtime state rather than configuration.
+CAMERA_TUNING_STATUS_FILE = runtime_path("camera-tuning")
+
+
+def set_camera_tuning_status(tuning_file, path=CAMERA_TUNING_STATUS_FILE):
+    """
+    Record which tuning file the camera actually loaded.
+
+    Args:
+        tuning_file (str): Path that was loaded, or None if the camera fell back
+            to libcamera's default (colour) tuning.
+        path (str): Where to record it.
+    """
+    try:
+        ensure_dir_exists(path)
+        with open(path, "w") as f:
+            f.write(tuning_file or "DEFAULT")
+    except Exception as e:
+        logging.error(f"Could not record camera tuning status to {path}: {e}")
+
+
+def get_camera_tuning_status(path=CAMERA_TUNING_STATUS_FILE):
+    """
+    Report the tuning file the camera last loaded.
+
+    Returns:
+        str: The tuning file path, "DEFAULT" when the camera fell back to
+            libcamera's default (colour) tuning - which means auto-exposure
+            behaves differently and the run is not comparable with correctly
+            tuned ones - or None if tracking has not run yet.
     """
     try:
         if os.path.exists(path):
             with open(path) as f:
-                content = f.read().strip().lower()
-                return content in ["true", "1", "yes"]
-        return False
+                return f.read().strip() or None
     except Exception as e:
-        logging.warning(f"Error reading NoIR setting from {path}: {e}")
-        return False
+        logging.warning(f"Could not read camera tuning status from {path}: {e}")
+    return None
 
 
-def set_noir_setting(use_noir, path="/etc/ethoscope/use_noir_tuning"):
-    """
-    Sets the NoIR tuning preference for cameras with IR pass-through filters.
-
-    Args:
-        use_noir (bool): True to enable NoIR tuning, False to use dynamic adaptation
-        path (str): Path to the configuration file
-    """
-    try:
-        ensure_dir_exists(path)
-
-        with open(path, "w") as f:
-            f.write("true" if use_noir else "false")
-
-        logging.info(f"NoIR tuning setting updated: use_noir={use_noir}")
-    except Exception as e:
-        logging.error(f"Error setting NoIR preference to {path}: {e}")
-        raise
-
-
-def get_maxfps_setting(path="/etc/ethoscope/maxfps_setting"):
+def get_maxfps_setting(path=None):
     """
     Reads the maximum FPS setting for camera operation.
 
@@ -1424,8 +1739,10 @@ def get_maxfps_setting(path="/etc/ethoscope/maxfps_setting"):
         path (str): Path to the configuration file
 
     Returns:
-        int: Maximum FPS value, defaults to 15 if file doesn't exist or invalid
+        int: Maximum FPS value, defaults to DEFAULT_MAXFPS if the file is
+            missing or invalid
     """
+    path = path or readable_config_path("maxfps_setting")
     try:
         if os.path.exists(path):
             with open(path) as f:
@@ -1436,18 +1753,20 @@ def get_maxfps_setting(path="/etc/ethoscope/maxfps_setting"):
                     return fps_value
                 else:
                     logging.warning(
-                        f"Invalid FPS value {fps_value} in {path}, using default 15"
+                        f"Invalid FPS value {fps_value} in {path}, using default "
+                        f"{DEFAULT_MAXFPS}"
                     )
-                    return 15
-        return 15  # Default value
+                    return DEFAULT_MAXFPS
+        return DEFAULT_MAXFPS
     except (ValueError, OSError) as e:
         logging.warning(
-            f"Error reading max FPS setting from {path}: {e}, using default 15"
+            f"Error reading max FPS setting from {path}: {e}, using default "
+            f"{DEFAULT_MAXFPS}"
         )
-        return 15
+        return DEFAULT_MAXFPS
 
 
-def set_maxfps_setting(max_fps, path="/etc/ethoscope/maxfps_setting"):
+def set_maxfps_setting(max_fps, path=None):
     """
     Sets the maximum FPS preference for camera operation.
 
@@ -1455,6 +1774,7 @@ def set_maxfps_setting(max_fps, path="/etc/ethoscope/maxfps_setting"):
         max_fps (int): Maximum FPS value (1-30)
         path (str): Path to the configuration file
     """
+    path = path or config_path("maxfps_setting")
     try:
         # Validate input
         if not isinstance(max_fps, int) or not (1 <= max_fps <= 30):
@@ -1473,7 +1793,7 @@ def set_maxfps_setting(max_fps, path="/etc/ethoscope/maxfps_setting"):
         raise
 
 
-def get_gain_setting(path="/etc/ethoscope/gain_setting"):
+def get_gain_setting(path=None):
     """
     Reads the camera gain setting for optimal tracking performance.
 
@@ -1481,8 +1801,10 @@ def get_gain_setting(path="/etc/ethoscope/gain_setting"):
         path (str): Path to the configuration file
 
     Returns:
-        float: Camera gain value, defaults to 1.0 if file doesn't exist or invalid
+        float: Camera gain value, defaults to DEFAULT_CAMERA_GAIN if the file is
+            missing or invalid.
     """
+    path = path or readable_config_path("gain_setting")
     try:
         if os.path.exists(path):
             with open(path) as f:
@@ -1493,18 +1815,20 @@ def get_gain_setting(path="/etc/ethoscope/gain_setting"):
                     return gain_value
                 else:
                     logging.warning(
-                        f"Invalid gain value {gain_value} in {path}, using default 1.0"
+                        f"Invalid gain value {gain_value} in {path}, using default "
+                        f"{DEFAULT_CAMERA_GAIN}"
                     )
-                    return 1.0
-        return 1.0  # Default value for minimal noise
+                    return DEFAULT_CAMERA_GAIN
+        return DEFAULT_CAMERA_GAIN
     except (ValueError, OSError) as e:
         logging.warning(
-            f"Error reading gain setting from {path}: {e}, using default 1.0"
+            f"Error reading gain setting from {path}: {e}, using default "
+            f"{DEFAULT_CAMERA_GAIN}"
         )
-        return 1.0
+        return DEFAULT_CAMERA_GAIN
 
 
-def set_gain_setting(gain, path="/etc/ethoscope/gain_setting"):
+def set_gain_setting(gain, path=None):
     """
     Sets the camera gain preference for optimal tracking performance.
 
@@ -1512,6 +1836,7 @@ def set_gain_setting(gain, path="/etc/ethoscope/gain_setting"):
         gain (float): Camera gain value (1.0-16.0, lower values reduce noise artifacts)
         path (str): Path to the configuration file
     """
+    path = path or config_path("gain_setting")
     try:
         # Validate input
         if not isinstance(gain, (int, float)) or not (1.0 <= gain <= 16.0):

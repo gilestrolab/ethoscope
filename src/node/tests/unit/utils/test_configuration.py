@@ -57,13 +57,16 @@ class TestConfigurationConstants:
 
     def test_set_default_config_file(self):
         """Test setting the default configuration file path."""
-        original_path = "/etc/ethoscope/ethoscope.conf"
+        # Import the module variable to check it was set
+        from ethoscope_node.utils import configuration
+
+        # Reason: restore the real previous value. Restoring a hard-coded
+        # /etc/ethoscope/ethoscope.conf made every later EthoscopeConfiguration()
+        # in the run load and re-save the developer's real config file.
+        original_path = configuration._default_config_file
         test_path = "/tmp/test-config.conf"
 
         set_default_config_file(test_path)
-
-        # Import the module variable to check it was set
-        from ethoscope_node.utils import configuration
 
         assert configuration._default_config_file == test_path
 
@@ -315,6 +318,35 @@ class TestEthoscopeConfigurationMerge:
         result = config._merge_with_defaults({})
 
         assert result == EthoscopeConfiguration.DEFAULT_SETTINGS
+
+    def test_merge_adds_the_storage_start_gates_to_an_older_config(self):
+        """
+        An installation whose alerts section predates the pre-flight keys still gets
+        them, which is what makes the low-space warning work without a config edit.
+        """
+        config = EthoscopeConfiguration.__new__(EthoscopeConfiguration)
+        config._logger = MagicMock()
+
+        result = config._merge_with_defaults(
+            {"alerts": {"enabled": True, "storage_warning_threshold": 75}}
+        )
+
+        alerts = result["alerts"]
+        assert alerts["storage_warning_threshold"] == 75
+        assert alerts["storage_start_warning_percent"] == 90
+        assert alerts["min_free_gb_tracking"] == 2
+        assert alerts["min_free_gb_video"] == 10
+        assert alerts["storage_percent_warning_ceiling_gb"] == 25
+
+    def test_merge_adds_the_retention_default_to_an_older_config(self):
+        """A config written before retention existed gets the 365-day default."""
+        config = EthoscopeConfiguration.__new__(EthoscopeConfiguration)
+        config._logger = MagicMock()
+
+        assert config._merge_with_defaults({})["retention"] == {"days": 365}
+        assert config._merge_with_defaults({"retention": {"days": 90}})[
+            "retention"
+        ] == {"days": 90}
 
     def test_merge_preserves_custom_values(self):
         """Test merging preserves custom values."""
@@ -570,10 +602,12 @@ class TestEthoscopeConfigurationSections:
         config._settings = {"section": {"old": "value"}}
         config._logger = MagicMock()
 
-        config.add_key("section", {"new": "data"})
+        with patch.object(config, "save") as mock_save:
+            config.add_key("section", {"new": "data"})
 
         assert config._settings["section"]["old"] == "value"
         assert config._settings["section"]["new"] == "data"
+        mock_save.assert_called_once()  # new keys must reach disk
 
     def test_add_key_creates_section_if_missing(self):
         """Test adding keys creates section if it doesn't exist."""
@@ -581,7 +615,8 @@ class TestEthoscopeConfigurationSections:
         config._settings = {}
         config._logger = MagicMock()
 
-        config.add_key("new_section", {"key": "value"})
+        with patch.object(config, "save"):
+            config.add_key("new_section", {"key": "value"})
 
         assert "new_section" in config._settings
         assert config._settings["new_section"]["key"] == "value"
@@ -604,6 +639,7 @@ class TestEthoscopeConfigurationUsers:
         """Test successful user addition."""
         config = EthoscopeConfiguration.__new__(EthoscopeConfiguration)
         config._logger = MagicMock()
+        config._settings = {}
 
         mock_db = MagicMock()
         mock_db.addUser.return_value = 1
@@ -627,6 +663,7 @@ class TestEthoscopeConfigurationUsers:
         """Test add_user handles database failure."""
         config = EthoscopeConfiguration.__new__(EthoscopeConfiguration)
         config._logger = MagicMock()
+        config._settings = {}
 
         mock_db = MagicMock()
         mock_db.addUser.return_value = 0  # Failure
@@ -844,12 +881,15 @@ class TestEthoscopeConfigurationSensorCRUD:
         assert "new_name" in config._settings["sensors"]
         assert "old_name" not in config._settings["sensors"]
 
-    def test_update_sensor_not_found(self):
-        """Test update_sensor raises error for missing sensor."""
+    def test_update_sensor_upserts_discovered_sensor(self):
+        """Editing a discovered-only sensor (not yet in config) persists it."""
         config = self._make_config()
-        with pytest.raises(ValueError) as exc_info:
-            config.update_sensor("nonexistent", {"name": "x"})
-        assert "not found" in str(exc_info.value)
+        with patch.object(config, "save"):
+            result = config.update_sensor(
+                "discovered", {"name": "discovered", "location": "lab"}
+            )
+        assert result["result"] == "success"
+        assert config._settings["sensors"]["discovered"]["location"] == "lab"
 
     def test_update_sensor_with_alerts(self):
         """Test sensor update preserves per-sensor alert config."""
@@ -1193,10 +1233,46 @@ class TestEthoscopeConfigurationSetup:
             with patch.object(config, "save"):
                 config.reset_setup()
 
-            assert (
-                config._settings["setup"]
-                == EthoscopeConfiguration.DEFAULT_SETTINGS["setup"]
-            )
+            # Compare against a literal, not against DEFAULT_SETTINGS: asserting
+            # equality with the class attribute passes even when that attribute
+            # has itself been polluted, which is exactly how the fresh-install
+            # reset bug went unnoticed (see test_fresh_install_does_not_pollute_defaults).
+            assert config._settings["setup"]["completed"] is False
+            assert config._settings["setup"]["steps_completed"] == []
+            assert config._settings["setup"]["setup_started"] is None
+
+    def test_fresh_install_does_not_pollute_class_defaults(self):
+        """A first run with no config file must not mutate DEFAULT_SETTINGS.
+
+        The defaults used to be shallow-copied, so on a brand-new node
+        ``_settings["setup"]`` *was* ``DEFAULT_SETTINGS["setup"]``. Completing
+        the wizard then flipped the class default to completed=True, and every
+        later "restore defaults" restored the polluted values — making
+        reset_setup() a silent no-op.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = EthoscopeConfiguration.__new__(EthoscopeConfiguration)
+            config._config_file = Path(tmpdir) / "ethoscope.conf"
+            config._settings = {}
+            config._logger = MagicMock()
+
+            # Fresh install: no config file on disk -> defaults are used.
+            with patch.object(config, "save"):
+                config.load()
+                config.mark_setup_step_completed("notifications")
+                config.complete_setup()
+
+            defaults = EthoscopeConfiguration.DEFAULT_SETTINGS["setup"]
+            assert defaults["completed"] is False
+            assert defaults["steps_completed"] == []
+            assert defaults["setup_completed"] is None
+
+            # ...and a reset genuinely clears the live settings.
+            with patch.object(config, "save"):
+                config.reset_setup()
+
+            assert config._settings["setup"]["completed"] is False
+            assert config._settings["setup"]["steps_completed"] == []
 
 
 class TestEthoscopeConfigurationTunnel:
@@ -1383,7 +1459,16 @@ class TestEthoscopeConfigurationAuthentication:
             config._settings = {"authentication": {"enabled": False}}
             config._logger = MagicMock()
 
-            with patch.object(config, "save"):
+            # Turning authentication on needs an admin with a PIN.
+            mock_db = MagicMock()
+            mock_db.has_admin_with_pin.return_value = True
+            with (
+                patch.object(config, "save"),
+                patch(
+                    "ethoscope_node.utils.etho_db.ExperimentalDB",
+                    return_value=mock_db,
+                ),
+            ):
                 result = config.update_authentication_config({"enabled": True})
 
             assert result["enabled"] is True
@@ -1398,7 +1483,16 @@ class TestEthoscopeConfigurationAuthentication:
             config._settings = {}
             config._logger = MagicMock()
 
-            with patch.object(config, "save"):
+            # Turning authentication on needs an admin with a PIN.
+            mock_db = MagicMock()
+            mock_db.has_admin_with_pin.return_value = True
+            with (
+                patch.object(config, "save"),
+                patch(
+                    "ethoscope_node.utils.etho_db.ExperimentalDB",
+                    return_value=mock_db,
+                ),
+            ):
                 result = config.update_authentication_config({"enabled": True})
 
             assert "authentication" in config._settings
@@ -1660,6 +1754,36 @@ class TestSSHKeyManagement:
                     assert keys_dir.exists()
                     assert private_key == str(keys_dir / "id_rsa")
                     assert public_key == str(keys_dir / "id_rsa.pub")
+
+    def test_ensure_ssh_keys_defaults_to_config_dir(self):
+        """Without an explicit keys_dir, keys resolve under the config dir.
+
+        Regression: backup helpers call ensure_ssh_keys() with no argument.
+        The default must track resolve_config_dir() so it stays aligned with
+        the scanner/server, which install keys into {config_dir}/keys.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            expected_keys_dir = Path(tmpdir) / "keys"
+
+            def mock_ssh_keygen(*args, **kwargs):
+                private_key_file = expected_keys_dir / "id_rsa"
+                public_key_file = expected_keys_dir / "id_rsa.pub"
+                private_key_file.write_text("fake private key")
+                public_key_file.write_text("fake public key")
+                return Mock(stdout="Key generated")
+
+            with patch(
+                "ethoscope_node.utils.configuration.resolve_config_dir",
+                return_value=tmpdir,
+            ):
+                with patch("subprocess.run", side_effect=mock_ssh_keygen):
+                    with patch(
+                        "ethoscope_node.utils.configuration._setup_system_ssh_config"
+                    ):
+                        private_key, public_key = ensure_ssh_keys()
+
+                        assert private_key == str(expected_keys_dir / "id_rsa")
+                        assert public_key == str(expected_keys_dir / "id_rsa.pub")
 
     def test_ensure_ssh_keys_returns_existing(self):
         """Test ensure_ssh_keys returns existing keys."""

@@ -15,6 +15,7 @@
 #   sudo ./install_ethoscope_debian.sh --from 3     # Resume from step 3
 #   sudo ./install_ethoscope_debian.sh --step 5     # Run only step 5
 #   sudo ./install_ethoscope_debian.sh --reset      # Reset device to ETHOSCOPE_000 defaults
+#   sudo ./install_ethoscope_debian.sh --prepare-image  # Sanitise for public .img capture
 #   sudo ./install_ethoscope_debian.sh --list       # List all steps
 #   sudo ./install_ethoscope_debian.sh --help       # Show this help
 #
@@ -123,6 +124,7 @@ show_help() {
     echo "  --from N        Resume installation from step N"
     echo "  --step N        Run only step N"
     echo "  --reset         Reset device to ETHOSCOPE_000 defaults"
+    echo "  --prepare-image Sanitise this device for public .img capture"
     echo "  --list          List all installation steps"
     echo "  --help          Show this help message"
     echo ""
@@ -233,6 +235,98 @@ reboot_and_resume() {
 }
 
 #===============================================================================
+# PWM LIGHT BACKEND: pigpio from source (Trixie and later)
+#===============================================================================
+#
+# Why this exists — the lesson, crystallised:
+#
+#  * The light daemon dims the LED with PWM. Two backends can do it: pigpio and
+#    lgpio/gpiozero. They are NOT interchangeable on the legacy boards, whose
+#    LED sits on GPIO17 (a non-hardware-PWM pin):
+#      - pigpio clocks PWM off the DMA engine, so it dims *any* GPIO cleanly and
+#        is immune to CPU load. A tracking ethoscope runs its Pi at saturation,
+#        so this matters.
+#      - lgpio times PWM on the CPU, so on a saturated Pi it visibly flickers on
+#        non-hardware-PWM pins. light_daemon.py therefore refuses lgpio on GPIO17
+#        and drops to steady on/off. lgpio only gives clean PWM on the hardware
+#        PWM pins 12/13/18/19.
+#    So on a GPIO17 board, dimming REQUIRES pigpio. gpiozero/lgpio (installed
+#    unconditionally in step 1) is only the fallback for hardware-PWM-pin boards.
+#
+#  * Debian Trixie — and Raspberry Pi OS from Trixie on — ships NO pigpio apt
+#    package (upstream is stepping away from it; it cannot run on the Pi 5). So
+#    the apt check in step 1 fails and we build the last tagged release, v79,
+#    from source. Verified on Pi 3B / Trixie / kernel 6.x / Python 3.13.
+#    Refs: https://forums.raspberrypi.com/viewtopic.php?t=392438
+#          https://github.com/joan2937/pigpio/issues/632
+#
+#  * Gotchas found the hard way, now handled below:
+#      - Python 3.12 removed the stdlib `distutils` that pigpio's setup.py
+#        imports. Without python3-setuptools + python3-full (which restore the
+#        setuptools distutils shim) `make install` dies with
+#        "ModuleNotFoundError: No module named 'distutils'".
+#      - `make install` installs under /usr/local (pigpiod -> /usr/local/bin),
+#        NOT /usr/bin like the old apt package, and ships NO systemd unit. We
+#        write the unit ourselves; step 7 resolves the binary path dynamically
+#        so the apt (/usr/bin) and source (/usr/local/bin) layouts both work.
+#      - pigpiod's default socket port 8888 collides with ethoscope_update on an
+#        ethoscope. Step 7 starts it on 8889 to match PIGPIO_PORT in
+#        light_daemon.py; `-l` keeps the socket on localhost only.
+#
+install_pigpio_from_source() {
+    print_info "Building pigpio v79 from source (no package on this release)..."
+
+    # setuptools/full provide the distutils shim pigpio's setup.py needs on 3.12+
+    apt-get install -y python3-setuptools python3-full
+
+    local src="/tmp/pigpio-79"
+    rm -rf "$src" /tmp/pigpio-v79.tar.gz
+    if ! wget -qO /tmp/pigpio-v79.tar.gz \
+            https://github.com/joan2937/pigpio/archive/refs/tags/v79.tar.gz; then
+        print_warning "Could not download pigpio source — light control stays on/off"
+        return 1
+    fi
+    tar zxf /tmp/pigpio-v79.tar.gz -C /tmp
+
+    if make -C "$src" -j"$(nproc)" && make -C "$src" install; then
+        ldconfig
+        print_success "Built and installed pigpio v79 (pigpiod -> $(command -v pigpiod))"
+    else
+        print_warning "pigpio build failed — light control falls back to lgpio/on-off"
+        return 1
+    fi
+
+    # Guarantee the Python client module even if the Makefile's deprecated
+    # `setup.py install` step was skipped or failed.
+    python3 -c "import pigpio" 2>/dev/null || \
+        pip3 install pigpio --break-system-packages --ignore-installed 2>/dev/null || true
+
+    # make install ships no unit, so provide a base one. Deliberately minimal:
+    # step 7 owns the port/host flags via a drop-in, keeping a single source of
+    # truth for the port across the apt and from-source layouts. pigpiod forks
+    # by default, hence Type=forking.
+    local pigpiod_bin
+    pigpiod_bin="$(command -v pigpiod || echo /usr/local/bin/pigpiod)"
+    cat > /etc/systemd/system/pigpiod.service <<PIGPIOD_UNIT
+[Unit]
+Description=pigpio daemon (built from source; DMA PWM backend for light control)
+After=network.target
+
+[Service]
+Type=forking
+ExecStart=${pigpiod_bin}
+ExecStop=/bin/systemctl kill pigpiod
+RestartSec=5
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+PIGPIOD_UNIT
+    systemctl daemon-reload 2>/dev/null || true
+    print_success "Installed pigpiod.service (port applied by step 7)"
+}
+
+#===============================================================================
 # STEP 1: PACKAGE INSTALLATION
 #===============================================================================
 
@@ -253,7 +347,23 @@ step_install_apt_packages() {
         python3-dev \
         libcap-dev \
         pkg-config \
+        python3-gpiozero \
+        python3-lgpio \
         git wget curl
+
+    # PWM backend for the light daemon. pigpio is the only backend that dims the
+    # LED on GPIO17 without CPU-load flicker (see install_pigpio_from_source
+    # above for the full rationale). Where an apt package still exists (Bookworm
+    # and earlier) use it; from Trixie on there is none, so build v79 from
+    # source. gpiozero/lgpio, installed unconditionally above, is the fallback.
+    print_info "Installing PWM backend for light control..."
+    if apt-cache show pigpio >/dev/null 2>&1; then
+        apt-get install -y pigpio python3-pigpio && \
+            print_success "Installed pigpio (PWM backend, apt)"
+    else
+        install_pigpio_from_source || \
+            print_warning "pigpio unavailable — light falls back to lgpio/on-off"
+    fi
 
     # NTP: ntp was removed in Trixie, replaced by ntpsec
     print_info "Installing NTP service..."
@@ -320,6 +430,13 @@ EOF
     git checkout dev
     git remote set-url origin git://node.local/ethoscope.git
 
+    # Secondary remote pointing straight at GitHub. `origin` stays on the local
+    # node mirror (git://node.local) for routine updates, but keeping a `github`
+    # remote lets a device fetch upstream directly when the node is unreachable
+    # or the mirror is stale (e.g. git fetch github && git checkout github/dev).
+    git remote add github "$GITHUB_REPO" 2>/dev/null || \
+        git remote set-url github "$GITHUB_REPO"
+
     # Use --system instead of --global to avoid requiring $HOME
     git config --system --add safe.directory /opt/ethoscope
 
@@ -332,8 +449,11 @@ EOF
     pip3 install picamera2 --break-system-packages 2>/dev/null || true
 
     print_info "Installing systemd service files..."
-    rm -rf /usr/lib/systemd/system/{ethoscope_device,ethoscope_listener,ethoscope_GPIO_listener,ethoscope_light,ethoscope_update}.service 2>/dev/null
-    ln -sf /opt/ethoscope/services/{ethoscope_device,ethoscope_listener,ethoscope_GPIO_listener,ethoscope_light,ethoscope_update}.service /usr/lib/systemd/system/
+    rm -rf /usr/lib/systemd/system/{ethoscope_device,ethoscope_listener,ethoscope_GPIO_listener,ethoscope_light,ethoscope_update,ethoscope_ssh_hostkeys}.service 2>/dev/null
+    ln -sf /opt/ethoscope/services/{ethoscope_device,ethoscope_listener,ethoscope_GPIO_listener,ethoscope_light,ethoscope_update,ethoscope_ssh_hostkeys}.service /usr/lib/systemd/system/
+
+    # Camera-config helper (shared by step 12 and the first-boot service).
+    chmod +x /opt/ethoscope/accessories/configure_pi_camera.sh 2>/dev/null || true
 
     print_info "Creating ethoclient command line tool..."
     echo $'#!/bin/env bash\npython /opt/ethoscope/src/ethoscope/scripts/ethoclient.py $@' > /usr/bin/ethoclient
@@ -401,7 +521,12 @@ step_configure_system_identity() {
     echo "en_GB.UTF-8 UTF-8" >> /etc/locale.gen
     locale-gen
 
-    echo $(date +%Y%m%d)_ethoscope000_${PI_MODEL}.img > /etc/sdimagename
+    # One image now serves multiple models (identical KMS camera config, no
+    # start_file override), so name it for the SUPPORTED SET, not the build host.
+    # Trixie 64-bit rules out the ARMv7 Pi 2, and the Pi 5 has no pigpio (light
+    # degrades to on/off) — so the real targets are Pi 3 and Pi 4. publish-image.sh
+    # derives the public name from this file, so it must reflect that.
+    echo "$(date +%Y%m%d)_ethoscope000_pi3_pi4.img" > /etc/sdimagename
 
     print_success "System identity configured as ETHOSCOPE_000"
 }
@@ -439,7 +564,37 @@ step_enable_system_services() {
     print_info "Enabling ethoscope services..."
     systemctl enable ethoscope_device.service ethoscope_listener.service \
         ethoscope_update.service ethoscope_GPIO_listener.service \
-        ethoscope_light.service
+        ethoscope_light.service ethoscope_ssh_hostkeys.service
+
+    # pigpiod drives the PWM light backend where it exists. From Trixie onwards
+    # it is absent and the daemon uses gpiozero/lgpio instead, which needs no
+    # service, so its absence is expected rather than a problem.
+    if systemctl list-unit-files 2>/dev/null | grep -q "^pigpiod\.service"; then
+        # pigpiod defaults to port 8888, which on an ethoscope belongs to
+        # ethoscope_update.service. It cannot bind there, and a client using the
+        # default port connects to the *update server*, is told the connection
+        # succeeded, and then sends GPIO commands to an HTTP server - light
+        # silently dead. Pin both sides to 8889 (see PIGPIO_PORT in light_daemon).
+        # This drop-in is the single place the port is defined, for both the apt
+        # unit and the from-source one. `-l` keeps the socket on localhost only.
+        # Resolve the binary dynamically: apt installs /usr/bin/pigpiod, a source
+        # build installs /usr/local/bin/pigpiod.
+        local pigpiod_bin
+        pigpiod_bin="$(command -v pigpiod || echo /usr/bin/pigpiod)"
+        mkdir -p /etc/systemd/system/pigpiod.service.d
+        cat > /etc/systemd/system/pigpiod.service.d/port.conf <<PIGPIOD_PORT
+[Service]
+ExecStart=
+ExecStart=${pigpiod_bin} -l -p 8889
+PIGPIOD_PORT
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable pigpiod.service 2>/dev/null && \
+            print_success "Enabled pigpiod.service on port 8889 (PWM backend for fades)"
+    else
+        print_info "pigpiod.service not present — light daemon will use gpiozero/lgpio PWM"
+        print_info "  (GPIO17 boards then get steady on/off only; dimming needs"
+        print_info "   pigpio, or the LED on a hardware-PWM GPIO: 12, 13, 18, 19)"
+    fi
 
     # NTP service
     print_info "Enabling NTP service..."
@@ -648,39 +803,24 @@ EOF
 step_configure_raspberry_pi_hardware() {
     print_info "Configuring hardware for $PI_MODEL..."
 
-    echo 'dtoverlay=disable-bt' >> "$BOOTCFG"
-    echo 'hdmi_force_hotplug=1' >> "$BOOTCFG"
-    echo 'dtparam=i2c_arm=on' >> "$BOOTCFG"
-    echo 'i2c-dev' >> /etc/modules-load.d/raspberrypi.conf
-    echo 'disable_camera_led=1' >> "$BOOTCFG"
+    # Model-agnostic hardware config. Idempotent so re-running --step 12 (or the
+    # reset path) never double-appends.
+    local line
+    for line in 'dtoverlay=disable-bt' 'hdmi_force_hotplug=1' \
+                'dtparam=i2c_arm=on' 'disable_camera_led=1'; do
+        grep -qxF "$line" "$BOOTCFG" 2>/dev/null || echo "$line" >> "$BOOTCFG"
+    done
+    grep -qxF 'i2c-dev' /etc/modules-load.d/raspberrypi.conf 2>/dev/null || \
+        echo 'i2c-dev' >> /etc/modules-load.d/raspberrypi.conf
 
-    case "$PI_MODEL" in
-        pi2|pi3)
-            print_info "Configuring legacy camera (Pi 2/3)..."
-            echo 'start_file=start_x.elf' >> "$BOOTCFG"
-            echo 'fixup_file=fixup_x.dat' >> "$BOOTCFG"
-            echo 'gpu_mem=256' >> "$BOOTCFG"
-            echo 'cma_lwm=' >> "$BOOTCFG"
-            echo 'cma_hwm=' >> "$BOOTCFG"
-            echo 'cma_offline_start=' >> "$BOOTCFG"
-            echo 'awb_auto_is_greyworld=1' >> "$BOOTCFG"
-            echo 'bcm2835-v4l2' > /etc/modules-load.d/picamera.conf
-            ;;
-        pi4|pi5)
-            print_info "Configuring camera for Pi ${PI_MODEL#pi}..."
-            echo 'dtoverlay=vc4-kms-v3d' >> "$BOOTCFG"
-            echo 'gpu_mem=256' >> "$BOOTCFG"
-            echo 'dtoverlay=imx219' >> "$BOOTCFG"
-            ;;
-        *)
-            print_info "Using basic camera configuration..."
-            echo 'gpu_mem=128' >> "$BOOTCFG"
-            echo 'dtoverlay=imx219' >> "$BOOTCFG"
-            ;;
-    esac
-
-    echo 'camera_auto_detect=1' >> "$BOOTCFG"
-    echo 'dtparam=camera=on' >> "$BOOTCFG"
+    # Camera config is written into a managed block by configure_pi_camera.sh.
+    # On Trixie the block is identical for every model (KMS + camera_auto_detect,
+    # no start_file override) so ONE image boots and runs the camera on Pi 3 and
+    # Pi 4 alike — no per-model first-boot reconfiguration needed. See the header
+    # of configure_pi_camera.sh for why the old start_x.elf split was fatal on Pi4.
+    print_info "Writing camera config for $PI_MODEL (managed block)..."
+    bash /opt/ethoscope/accessories/configure_pi_camera.sh \
+        --model "$PI_MODEL" --config "$BOOTCFG" || true
 
     print_success "Hardware configured for $PI_MODEL"
 }
@@ -793,6 +933,80 @@ do_reset() {
 }
 
 #===============================================================================
+# PREPARE FOR IMAGING
+#===============================================================================
+# Sanitise a configured card so it can be captured as a distributable .img.
+# Everything here was learned making the first Trixie public image (2026-08):
+#
+#  * SSH host keys are per-device. Baked into an image, every flashed device
+#    would share them — a security hole and an endless stream of host-key
+#    mismatch warnings. Delete them here; ethoscope_ssh_hostkeys.service
+#    (installed in step 3, enabled in step 7) mints fresh, unique keys on the
+#    first boot after flashing.
+#
+#    NB: do NOT rely on Raspberry Pi OS's own regenerate_ssh_host_keys.service
+#    for this — it is gated on ConditionFirstBoot=yes, which fires only when
+#    /etc/machine-id is uninitialised. We keep a valid machine-id on purpose
+#    (see below), so that condition is never true and the stock unit never runs.
+#    Without keys, "sshd -t" fails and ssh.service refuses to start (connection
+#    refused). ethoscope_ssh_hostkeys.service triggers on the real condition
+#    (keys absent) instead, so it is immune to that interaction.
+#
+#  * DO **NOT** blank /etc/machine-id. systemd reads an empty machine-id as
+#    ConditionFirstBoot=yes, which can fire first-boot units that block on a
+#    console the headless device doesn't have — i.e. a hung first boot. A shared
+#    base machine-id is harmless here: the ethoscope regenerates its own when it
+#    is renamed from ETHOSCOPE_000 to a real device number. So we only guarantee
+#    a valid, NON-EMPTY machine-id and otherwise leave it alone.
+#
+#  * Drop install logs, shell history, stale ssh known_hosts, package/pip caches
+#    and the journal so the image is clean and as small as possible before
+#    ethoscope-image.sh --shrink runs on the captured file.
+#
+# After this: power off cleanly (sudo poweroff — never pull power), capture the
+# card (dd / rpi-imager), then finish on the .img with:
+#     sudo ./ethoscope-image.sh --rename --shrink path/to/image.img
+prepare_image() {
+    check_root
+    print_header
+    print_info "Preparing this device for image capture..."
+
+    print_info "Removing install artefacts, shell history and known_hosts..."
+    rm -f /home/ethoscope/install*.log /home/ethoscope/install_ethoscope_debian.sh
+    rm -f /home/ethoscope/.bash_history /root/.bash_history
+    rm -f /home/ethoscope/.ssh/known_hosts /root/.ssh/known_hosts
+    clear_progress
+
+    print_info "Deleting SSH host keys (regenerated uniquely on first boot)..."
+    rm -f /etc/ssh/ssh_host_*
+
+    # Guarantee a valid machine-id, but never an empty one (see header note).
+    if [[ ! -s /etc/machine-id ]]; then
+        print_warning "machine-id was empty — regenerating (an empty one can hang first boot)"
+        systemd-machine-id-setup
+    fi
+    print_info "Leaving machine-id intact: $(cat /etc/machine-id)"
+
+    reset_clean_package_cache
+    rm -rf /root/.cache/pip /home/ethoscope/.cache/pip
+
+    print_info "Vacuuming the systemd journal..."
+    journalctl --rotate >/dev/null 2>&1 || true
+    journalctl --vacuum-time=1s >/dev/null 2>&1 || true
+
+    echo ""
+    echo -e "${GREEN}===============================================${NC}"
+    echo -e "${GREEN} Device ready for image capture${NC}"
+    echo -e "${GREEN}===============================================${NC}"
+    echo ""
+    echo -e "  Next:"
+    echo -e "    1. ${BOLD}sudo poweroff${NC}   (clean shutdown — never pull power)"
+    echo -e "    2. Capture the card, e.g. ${BOLD}dd if=/dev/mmcblkX of=ethoscope.img bs=4M${NC}"
+    echo -e "    3. ${BOLD}sudo ./ethoscope-image.sh --rename --shrink ethoscope.img${NC}"
+    echo ""
+}
+
+#===============================================================================
 # STEP DISPATCHER
 #===============================================================================
 
@@ -864,6 +1078,10 @@ main() {
                 ;;
             --reset)
                 do_reset
+                exit 0
+                ;;
+            --prepare-image|--prepare)
+                prepare_image
                 exit 0
                 ;;
             --apt-install)

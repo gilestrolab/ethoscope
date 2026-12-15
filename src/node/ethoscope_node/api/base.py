@@ -59,10 +59,12 @@ class BaseAPI:
         self.config = server_instance.config
         self.device_scanner = server_instance.device_scanner
         self.sensor_scanner = server_instance.sensor_scanner
+        self.incubator_scanner = server_instance.incubator_scanner
         self.database = server_instance.database
 
         # Common directories
         self.results_dir = server_instance.results_dir
+        self.videos_dir = server_instance.videos_dir
         self.sensors_dir = server_instance.sensors_dir
         self.roi_templates_dir = server_instance.roi_templates_dir
         self.tmp_imgs_dir = server_instance.tmp_imgs_dir

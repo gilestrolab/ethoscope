@@ -171,10 +171,12 @@
                 <span ng-show="sortType == 'time' && sortReverse" class="fa fa-caret-up"></span>
         </th>
         <th>
-            <a href="#" ng-click="sortType = 'time_since_backup'; sortReverse = !sortReverse">
+            <a href="#" ng-click="sortType = 'last_backup'; sortReverse = !sortReverse">
                 Time since backup
-                <span ng-show="sortType == 'time_since_backup' && !sortReverse" class="fa fa-caret-down"></span>
-                <span ng-show="sortType == 'time_since_backup' && sortReverse" class="fa fa-caret-up"></span>
+                <span ng-show="sortType == 'last_backup' && !sortReverse" class="fa fa-caret-down"></span>
+                <span ng-show="sortType == 'last_backup' && sortReverse" class="fa fa-caret-up"></span>
+            </a>
+            <div class="backup-cycle" ng-if="getBackupCycleText()" title="{{getBackupCycleTitle()}}">{{getBackupCycleText()}}</div>
         </th>
         <th>
             <a href="#" ng-click="sortType = 'experimental_info.current.name'; sortReverse = !sortReverse">
@@ -202,14 +204,14 @@
         </th>
     </thead>
     <tbody>
-        <tr ng-repeat="device in devices | orderObjectBy:sortType:sortReverse:orderEthoscopes | filter:filterEthoscopes" ng-if="showOnline ? (device.status != 'offline') : (device.status == 'offline')">
+        <tr ng-repeat="device in devices | orderObjectBy:(sortType == 'last_backup' ? lastBackupTime : sortType):sortReverse:orderEthoscopes | filter:filterEthoscopes" ng-if="showOnline ? (device.status != 'offline' && device.status != 'shutdown') : (device.status == 'offline' || device.status == 'shutdown')">
             <td>
-                <div ng-if="device.status != 'offline'">
+                <div ng-if="device.status != 'offline' && device.status != 'shutdown'">
                     <a ng-href="#!/ethoscope/{{device.id}}" target="_blank">
                         <span>{{device.name || device.id}}</span>
                     </a>
                 </div>
-                <div ng-if="device.status == 'offline'">
+                <div ng-if="device.status == 'offline' || device.status == 'shutdown'">
                     <span>{{device.name || device.id}}</span>
                 </div>
             </td>
@@ -221,29 +223,32 @@
                 <span ng-if="device.status == 'streaming'" class="fa fa-play-circle color-red" title={{device.status}}></span>
                 <span ng-if="device.status == 'stopped'" class="fa fa-stop-circle" title={{device.status}}></span>
                 <span ng-if="device.status == 'busy'" class="fa fa-question color-coral-red" title="Device online but busy (cannot get status)"></span>
-                <span ng-if="device.status == 'unreached' && device.status_details.trigger_source == 'graceful'" class="fa fa-power-off" title="Device rebooting (user-initiated)"></span>
-                <span ng-if="device.status == 'unreached' && device.status_details.trigger_source != 'graceful'" class="fa fa-wifi color-coral-red flash-slow" title="Device temporarily unreachable"></span>
+                <!-- Gone because the node asked it to: expected, so no flashing -->
+                <span ng-if="device.status == 'rebooting'" class="fa fa-power-off" title="Rebooting (requested from the node)"></span>
+                <span ng-if="device.status == 'shutdown'" class="fa fa-power-off" style="color: grey;" title="Shut down from the node"></span>
+                <span ng-if="device.status == 'unreached'" class="fa fa-wifi color-coral-red flash-slow" title="Device temporarily unreachable"></span>
                 <span ng-if="device.underpowered == true" class="fa fa-bolt" title="The device is underpowered!"></span></td>
             <td>{{secToDate(device.time || device.last_seen)}}</td>
             <td>
                 <span class="fa fa-video-camera backup-status-icon" ng-class="getVideoBackupStatusClass(device)" title="{{getVideoBackupStatusTitle(device)}}"></span>
                 <span class="fa fa-database backup-status-icon" ng-class="getDatabaseBackupStatusClass(device)" title="{{getDatabaseBackupStatusTitle(device)}}"></span>
-                <span>{{getBackupStatusText(device)}}</span>
+                <span ng-class="{'color-red': backupFailed(device)}" title="{{getBackupTimeTitle(device)}}">{{getBackupStatusText(device)}}</span>
             </td>
             <td>
-                <span ng-if="device.experimental_info.current.name != ''">{{device.experimental_info.current.name}}</span>
-                <span ng-if="device.previous_user != '' && device.status == 'stopped'" style="color:grey;">{{device.previous_user}}</span>
+                <span ng-if="device.experimental_info.current.name">{{device.experimental_info.current.name}}</span>
+                <span ng-if="!device.experimental_info.current.name && lastKnownUser(device)" style="color:grey;" title="Last known user">{{lastKnownUser(device)}}</span>
             </td>
             <td>
-                <span ng-if="device.experimental_info.current.location != ''">{{device.experimental_info.current.location}}</span>
-                <span ng-if="device.previous_location != '' && device.status == 'stopped'" style="color:grey;">{{device.previous_location}}</span>
+                <span ng-if="device.experimental_info.current.location">{{device.experimental_info.current.location}}</span>
+                <span ng-if="!device.experimental_info.current.location && lastKnownLocation(device)" style="color:grey;" title="Last known location">{{lastKnownLocation(device)}}</span>
+            </td>
             <td>
                 <span ng-if="device.status == 'offline' && device.last_ip" ng-click="pokeDevice(device)" class="poke-ip-button" title="Click to attempt re-adding this device ({{device.last_ip}})">
                     <span class="fa fa-refresh fa-xs"></span> {{device.last_ip}}
                 </span>
                 <span ng-if="device.status == 'offline' && !device.last_ip" title="No IP available" style="color: grey;">No IP</span>
-                <span ng-if="device.status == 'unreached'" title="Last known IP (device unreachable)" style="color: grey;">{{device.last_ip || device.ip || 'No IP'}}</span>
-                <span ng-if="device.status != 'offline' && device.status != 'unreached'" title="pinged: {{device.ping}} times">{{device.ip}}</span>
+                <span ng-if="device.status == 'unreached' || device.status == 'rebooting' || device.status == 'shutdown'" title="Last known IP" style="color: grey;">{{device.last_ip || device.ip || 'No IP'}}</span>
+                <span ng-if="device.status != 'offline' && device.status != 'unreached' && device.status != 'rebooting' && device.status != 'shutdown'" title="pinged: {{device.ping}} times">{{device.ip}}</span>
             </td>
             <td title="{{device.id}}">{{device.id.substring(0,6)}}</td>
         </tr>

@@ -33,10 +33,14 @@ import sqlite3
 import string
 import traceback
 
+from ethoscope_node.incubators.hierarchy import ROOM, is_room, normalise_type
 from ethoscope_node.utils.configuration import migrate_conf_file
+from ethoscope_node.utils.paths import resolve_config_dir
 
-# Module-level default configuration directory
-_default_config_dir = "/etc/ethoscope"
+# Module-level default configuration directory.
+# Resolved from ETHOSCOPE_CONFIG_DIR / {ETHOSCOPE_DATA_DIR}/config at import time;
+# server.py overrides this via set_default_config_dir() with the CLI-resolved path.
+_default_config_dir = resolve_config_dir()
 
 
 def set_default_config_dir(path: str) -> None:
@@ -201,7 +205,15 @@ class ExperimentalDB(multiprocessing.Process):
                                 lights_on TEXT DEFAULT '',
                                 lights_off TEXT DEFAULT '',
                                 light_period_minutes INTEGER DEFAULT 1440,
-                                light_cycle_anchor REAL
+                                light_cycle_anchor REAL,
+                                hostname TEXT,
+                                fade_in_seconds INTEGER DEFAULT 1,
+                                fade_out_seconds INTEGER DEFAULT 1,
+                                max_light INTEGER DEFAULT 100,
+                                crepuscular INTEGER DEFAULT 0,
+                                type TEXT DEFAULT 'normal',
+                                set_temp REAL,
+                                parent TEXT DEFAULT ''
                             );"""
 
         # device_interventions: append-only log of user-originated mutating actions
@@ -255,6 +267,22 @@ class ExperimentalDB(multiprocessing.Process):
             self._migrate_incubators_add_period_and_anchor()
             # Migration 9: Add termination_reason column to runs table
             self._migrate_runs_add_termination_reason()
+            # Migration 10: Add hostname column to incubators (binds a record to a
+            # physical WiFi incubator unit, e.g. "incubator-1")
+            self._migrate_incubators_add_hostname()
+            # Migration 11: Add per-incubator fade-in/out timing and peak
+            # brightness — pushed to the firmware along with the schedule.
+            self._migrate_incubators_add_fade()
+            # Migration 12: Add 'crepuscular' toggle that selects between
+            # hard on/off transitions (default 0) and a smoothstep-curve
+            # fade using the fade_in/out timings.
+            self._migrate_incubators_add_crepuscular()
+            # Migration 13: Add incubator category ('type': normal/smart/virtual)
+            # and a temperature setpoint ('set_temp') used only by smart units.
+            self._migrate_incubators_add_type_and_set_temp()
+            # Migration 14: Add the incubator 'parent' column — the physical
+            # incubator a virtual "shoe box" sits inside ('' / 'Room' = none).
+            self._migrate_incubators_add_parent()
         except Exception as e:
             logging.error(f"Error during database migration: {e}")
 
@@ -699,6 +727,153 @@ class ExperimentalDB(multiprocessing.Process):
 
         except Exception as e:
             logging.error(f"Error migrating incubators table (period/anchor): {e}")
+
+    def _migrate_incubators_add_hostname(self):
+        """
+        Add a ``hostname`` column to the incubators table if absent. It binds a
+        DB incubator record to a physical WiFi incubator unit by its mDNS
+        hostname (``incubator-<id>``); NULL means the record is not yet bound to
+        any hardware.
+        """
+        try:
+            check_columns = f"PRAGMA table_info({self._incubators_table_name})"
+            table_info = self.executeSQL(check_columns)
+
+            if not isinstance(table_info, list):
+                return
+
+            has_hostname = any(col[1] == "hostname" for col in table_info)
+            if not has_hostname:
+                self.executeSQL(
+                    f"ALTER TABLE {self._incubators_table_name} "
+                    f"ADD COLUMN hostname TEXT"
+                )
+                logging.info("Added hostname to incubators table")
+
+        except Exception as e:
+            logging.error(f"Error migrating incubators table (hostname): {e}")
+
+    def _migrate_incubators_add_fade(self):
+        """
+        Add ``fade_in_seconds`` / ``fade_out_seconds`` / ``max_light`` columns
+        to the incubators table if absent. Together they parameterise how the
+        smart-incubator firmware ramps its panel LED at each light transition:
+        the schedule decides when, these decide how steep and how bright.
+        """
+        try:
+            table_info = self.executeSQL(
+                f"PRAGMA table_info({self._incubators_table_name})"
+            )
+            if not isinstance(table_info, list):
+                return
+
+            existing = {col[1] for col in table_info}
+            to_add = [
+                ("fade_in_seconds", "INTEGER DEFAULT 1"),
+                ("fade_out_seconds", "INTEGER DEFAULT 1"),
+                ("max_light", "INTEGER DEFAULT 100"),
+            ]
+            for col_name, col_def in to_add:
+                if col_name not in existing:
+                    self.executeSQL(
+                        f"ALTER TABLE {self._incubators_table_name} "
+                        f"ADD COLUMN {col_name} {col_def}"
+                    )
+                    logging.info("Added %s to incubators table", col_name)
+
+        except Exception as e:
+            logging.error(f"Error migrating incubators table (fade): {e}")
+
+    def _migrate_incubators_add_crepuscular(self):
+        """
+        Add a ``crepuscular`` integer column (0/1) to the incubators table if
+        absent. When 0 (default), light transitions are hard on/off. When 1,
+        the daemon (and the smart-incubator firmware) ramp along a smoothstep
+        S-curve over the configured fade_in_seconds / fade_out_seconds, for a
+        sunset-like dusk and dawn.
+        """
+        try:
+            table_info = self.executeSQL(
+                f"PRAGMA table_info({self._incubators_table_name})"
+            )
+            if not isinstance(table_info, list):
+                return
+
+            existing = {col[1] for col in table_info}
+            if "crepuscular" not in existing:
+                self.executeSQL(
+                    f"ALTER TABLE {self._incubators_table_name} "
+                    f"ADD COLUMN crepuscular INTEGER DEFAULT 0"
+                )
+                logging.info("Added crepuscular to incubators table")
+        except Exception as e:
+            logging.error(f"Error migrating incubators table (crepuscular): {e}")
+
+    def _migrate_incubators_add_type_and_set_temp(self):
+        """
+        Add the incubator category and temperature-setpoint columns if absent.
+
+        ``type`` is the incubator category — one of 'normal' (manual, light only),
+        'smart' (firmware-backed, light + temperature) or 'virtual' (short-lived
+        manual "shoe box" used to fragment a light regime). Existing rows default
+        to 'normal'. ``set_temp`` is the target temperature in °C, used only by
+        smart units and pushed to the firmware; NULL for non-smart incubators.
+        """
+        try:
+            table_info = self.executeSQL(
+                f"PRAGMA table_info({self._incubators_table_name})"
+            )
+            if not isinstance(table_info, list):
+                return
+
+            existing = {col[1] for col in table_info}
+            if "type" not in existing:
+                self.executeSQL(
+                    f"ALTER TABLE {self._incubators_table_name} "
+                    f"ADD COLUMN type TEXT DEFAULT 'normal'"
+                )
+                logging.info("Added type to incubators table")
+            if "set_temp" not in existing:
+                self.executeSQL(
+                    f"ALTER TABLE {self._incubators_table_name} ADD COLUMN set_temp REAL"
+                )
+                logging.info("Added set_temp to incubators table")
+        except Exception as e:
+            logging.error(f"Error migrating incubators table (type/set_temp): {e}")
+
+    def _migrate_incubators_add_parent(self):
+        """
+        Add the ``parent`` column to the incubators table if absent.
+
+        A virtual incubator (a short-lived "shoe box") normally sits inside a
+        proper incubator, so its own record does not say where the animals
+        are. ``parent`` holds the name of that enclosing physical incubator,
+        or the sentinel 'Room' when the box stands in the open room. Normal
+        and smart incubators leave it empty. See
+        :mod:`ethoscope_node.incubators.hierarchy` for the rules.
+        """
+        try:
+            table_info = self.executeSQL(
+                f"PRAGMA table_info({self._incubators_table_name})"
+            )
+            if not isinstance(table_info, list):
+                return
+
+            existing = {col[1] for col in table_info}
+            if "parent" not in existing:
+                self.executeSQL(
+                    f"ALTER TABLE {self._incubators_table_name} "
+                    f"ADD COLUMN parent TEXT DEFAULT ''"
+                )
+                logging.info("Added parent to incubators table")
+                # Existing virtual boxes predate the column: default them to
+                # the Room sentinel rather than leaving "where is it?" blank.
+                self.executeSQL(
+                    f"UPDATE {self._incubators_table_name} "
+                    f"SET parent = '{ROOM}' WHERE type = 'virtual'"
+                )
+        except Exception as e:
+            logging.error(f"Error migrating incubators table (parent): {e}")
 
     def getRun(self, run_id, asdict=False):
         """
@@ -1155,7 +1330,7 @@ class ExperimentalDB(multiprocessing.Process):
             username: Username (required)
             fullname: Full name of the user
             pin: User's PIN code
-            email: Email address (required)
+            email: Email address, unique when given (the web forms require one)
             telephone: Phone number
             labname: Laboratory/group name
             active: Whether user is active (1) or not (0)
@@ -1169,10 +1344,6 @@ class ExperimentalDB(multiprocessing.Process):
             logging.error("Username is required for adding user")
             return -1
 
-        if not email:
-            logging.error("Email is required for adding user")
-            return -1
-
         if created is None:
             created = datetime.datetime.now().timestamp()
 
@@ -1183,9 +1354,9 @@ class ExperimentalDB(multiprocessing.Process):
                 logging.error(f"User with username '{username}' already exists")
                 return -1
 
-            # Check if email already exists
-            existing = self.getUserByEmail(email)
-            if existing:
+            # Reason: users migrated from an old node's configuration often have no email; they
+            # must still be imported, so the email is checked for uniqueness only when given.
+            if email and self.getUserByEmail(email):
                 logging.error(f"User with email '{email}' already exists")
                 return -1
 
@@ -1354,7 +1525,11 @@ class ExperimentalDB(multiprocessing.Process):
             """Map database field names and types to frontend format."""
             # Normalize PIN: old entries may be stored as int (0 instead of "0000")
             raw_pin = row_dict.get("pin", "")
-            if isinstance(raw_pin, int):
+            # Reason: a NULL pin must read as "no PIN". str(None) gave "None",
+            # which the users page then saved back as a working plaintext PIN.
+            if raw_pin is None:
+                raw_pin = ""
+            elif isinstance(raw_pin, int):
                 raw_pin = str(raw_pin).zfill(4)
 
             return {
@@ -1396,6 +1571,14 @@ class ExperimentalDB(multiprocessing.Process):
         lights_off: str = "",
         light_period_minutes: int = 1440,
         light_cycle_anchor: float = None,
+        hostname: str = None,
+        fade_in_seconds: int = 1,
+        fade_out_seconds: int = 1,
+        max_light: int = 100,
+        crepuscular: int = 0,
+        type: str = "normal",
+        set_temp: float = None,
+        parent: str = "",
     ):
         """
         Add a new incubator to the database.
@@ -1411,6 +1594,22 @@ class ExperimentalDB(multiprocessing.Process):
             lights_off: Lights-off time HH:MM
             light_period_minutes: Cycle length in minutes (default 1440 = 24h)
             light_cycle_anchor: Unix timestamp marking ZT0; None = wall-clock midnight
+            hostname: mDNS hostname of the bound physical unit (e.g. "incubator-1");
+                None = not bound to any hardware
+            fade_in_seconds: Panel-LED ramp-up duration in seconds (firmware default 1)
+            fade_out_seconds: Panel-LED ramp-down duration in seconds (firmware default 1)
+            max_light: Peak brightness for the panel LED (0–100, default 100)
+            crepuscular: 1 to enable a sunset-like smoothstep fade between
+                0 % and max_light at each transition; 0 (default) keeps the
+                legacy hard on/off behaviour and ignores the fade timings
+            type: Incubator category — 'normal' (manual, light only),
+                'smart' (firmware-backed, light + temperature) or 'virtual'
+                (short-lived manual unit). Invalid values fall back to 'normal'.
+            set_temp: Target temperature in °C for smart units (pushed to the
+                firmware); None for non-smart incubators
+            parent: Name of the physical incubator a virtual "shoe box" sits
+                inside, or 'Room' when it stands in the open room. Ignored
+                (stored empty) for normal and smart incubators.
 
         Returns:
             ID of the inserted incubator or -1 if error
@@ -1440,15 +1639,39 @@ class ExperimentalDB(multiprocessing.Process):
             anchor_sql = (
                 "NULL" if light_cycle_anchor is None else f"{float(light_cycle_anchor)}"
             )
+            hostname_sql = (
+                "NULL"
+                if hostname is None
+                else f"'{hostname.replace(chr(39), chr(39) * 2)}'"
+            )
+            fade_in_sql = int(fade_in_seconds) if fade_in_seconds is not None else 1
+            fade_out_sql = int(fade_out_seconds) if fade_out_seconds is not None else 1
+            max_light_sql = int(max_light) if max_light is not None else 100
+            crepuscular_sql = 1 if int(crepuscular or 0) else 0
+            type_sql = normalise_type(type)
+            set_temp_sql = "NULL" if set_temp is None else f"{float(set_temp)}"
+            # Only a virtual box carries a parent, and it always declares one:
+            # a physical incubator's name or the 'Room' sentinel.
+            if type_sql != "virtual":
+                parent_value = ""
+            elif is_room(parent):
+                parent_value = ROOM
+            else:
+                parent_value = str(parent).strip()
+            escaped_parent = parent_value.replace("'", "''")
 
             sql_add_incubator = f"""
             INSERT INTO {self._incubators_table_name}
             (name, location, owner, description, created, active,
-             lights_on, lights_off, light_period_minutes, light_cycle_anchor)
+             lights_on, lights_off, light_period_minutes, light_cycle_anchor, hostname,
+             fade_in_seconds, fade_out_seconds, max_light, crepuscular, type, set_temp,
+             parent)
             VALUES ('{escaped_name}', '{escaped_location}', '{escaped_owner}',
                     '{escaped_description}', '{created}', {active},
                     '{escaped_lights_on}', '{escaped_lights_off}',
-                    {period_sql}, {anchor_sql})
+                    {period_sql}, {anchor_sql}, {hostname_sql},
+                    {fade_in_sql}, {fade_out_sql}, {max_light_sql}, {crepuscular_sql},
+                    '{type_sql}', {set_temp_sql}, '{escaped_parent}')
             """
 
             result = self.executeSQL(sql_add_incubator)
@@ -1468,12 +1691,23 @@ class ExperimentalDB(multiprocessing.Process):
 
         Args:
             incubator_id: Database ID of incubator to update (either incubator_id or name required)
-            name: Name of incubator to update (either incubator_id or name required)
-            **updates: Fields to update (location, owner, description, active)
+            name: Name of incubator to look up. When ``incubator_id`` is also
+                given, the id is the lookup key and ``name`` is treated as the
+                new value to write (i.e. a rename).
+            **updates: Fields to update (location, owner, description, active, ...)
 
         Returns:
             Number of rows affected or -1 if error
         """
+        # Disambiguate the overloaded `name` argument: with an explicit id, the
+        # id is the lookup key and `name` is a value to persist (rename). Without
+        # an id, `name` is the lookup key. This is the only way to update the
+        # name column, since `name` is otherwise consumed as a named parameter
+        # and can never reach **updates.
+        if incubator_id is not None and name is not None:
+            updates = {"name": name, **updates}
+            name = None
+
         if not incubator_id and not name:
             logging.error(
                 "Either incubator_id or name must be provided for updating incubator"
@@ -1502,12 +1736,20 @@ class ExperimentalDB(multiprocessing.Process):
                     "description",
                     "lights_on",
                     "lights_off",
+                    "type",
+                    "parent",
                 ]:
                     escaped_value = str(value).replace("'", "''")
                     set_clauses.append(f"{field} = '{escaped_value}'")
                 elif field in ["active"]:
                     set_clauses.append(f"{field} = {int(value)}")
-                elif field == "light_period_minutes":
+                elif field in (
+                    "light_period_minutes",
+                    "fade_in_seconds",
+                    "fade_out_seconds",
+                    "max_light",
+                    "crepuscular",
+                ):
                     set_clauses.append(f"{field} = {int(value)}")
                 elif field == "light_cycle_anchor":
                     # Explicit None clears the anchor (returns cycle to legacy wall-clock mode).
@@ -1515,6 +1757,19 @@ class ExperimentalDB(multiprocessing.Process):
                         set_clauses.append(f"{field} = NULL")
                     else:
                         set_clauses.append(f"{field} = {float(value)}")
+                elif field == "set_temp":
+                    # Explicit None clears the setpoint (e.g. when a unit becomes non-smart).
+                    if value is None:
+                        set_clauses.append(f"{field} = NULL")
+                    else:
+                        set_clauses.append(f"{field} = {float(value)}")
+                elif field == "hostname":
+                    # Explicit None unbinds the record from any physical unit.
+                    if value is None:
+                        set_clauses.append(f"{field} = NULL")
+                    else:
+                        escaped_value = str(value).replace("'", "''")
+                        set_clauses.append(f"{field} = '{escaped_value}'")
                 elif field == "created":
                     set_clauses.append(f"{field} = '{value}'")
                 else:
@@ -1713,6 +1968,53 @@ class ExperimentalDB(multiprocessing.Process):
         except Exception as e:
             logging.error(f"Error checking recent intervention for {device_id}: {e}")
             return False
+
+    def getLastKnownLocations(self) -> dict:
+        """
+        Where each ethoscope last ran, according to the runs table.
+
+        The scanner only knows where a device is while it is online — a device
+        that is switched off reports nothing at all. The runs table remembers,
+        so this is what lets an offline ethoscope still be shown inside the
+        incubator it was last used in.
+
+        Returns:
+            dict: ``{ethoscope_id: {"location", "since", "user", "run_id",
+            "status"}}`` for every device that has at least one run with a
+            recorded location. ``since`` is a unix timestamp (None when the
+            stored start_time cannot be parsed).
+        """
+        try:
+            # Bare columns alongside MAX() are well defined in SQLite: they come
+            # from the row that holds the maximum. start_time is written by
+            # addRun() as an ISO string, which sorts chronologically.
+            rows = self.executeSQL(
+                f"SELECT ethoscope_id, location, user_name, run_id, status, "
+                f"MAX(start_time) AS start_time FROM {self._runs_table_name} "
+                "WHERE location IS NOT NULL AND TRIM(location) != '' "
+                "GROUP BY ethoscope_id"
+            )
+            if not isinstance(rows, list):
+                return {}
+
+            locations = {}
+            for row in rows:
+                record = dict(row)
+                device_id = record.get("ethoscope_id")
+                if not device_id:
+                    continue
+                parsed = self._parse_session_time(record.get("start_time"))
+                locations[device_id] = {
+                    "location": str(record.get("location") or "").strip(),
+                    "since": parsed.timestamp() if parsed else None,
+                    "user": record.get("user_name") or "",
+                    "run_id": record.get("run_id") or "",
+                    "status": record.get("status") or "",
+                }
+            return locations
+        except Exception as e:
+            logging.error(f"Error fetching last known device locations: {e}")
+            return {}
 
     def getOpenRunsForDevice(self, device_id: str) -> list[str]:
         """Return run_ids of any runs for this device that are not yet finalised."""
@@ -2592,6 +2894,25 @@ class ExperimentalDB(multiprocessing.Process):
         except Exception as e:
             logging.error(f"Error verifying PIN for user {username}: {e}")
             return False
+
+    def has_admin_with_pin(self) -> bool:
+        """
+        Tell whether at least one active administrator has a PIN.
+
+        Authentication may only be turned on when this holds, otherwise no-one
+        could log in to administer the node. The raw ``pin`` column is read, as
+        verify_pin() does, rather than getAllUsers(), which rewrites stored values.
+
+        Returns:
+            bool: True if an active admin with a non-empty PIN exists.
+        """
+        sql = (
+            f"SELECT 1 FROM {self._users_table_name} "
+            "WHERE active = 1 AND isadmin = 1 "
+            "AND pin IS NOT NULL AND TRIM(pin) != '' LIMIT 1"
+        )
+        rows = self.executeSQL(sql)
+        return isinstance(rows, list) and len(rows) > 0
 
     def authenticate_user(self, username: str, pin: str) -> dict | None:
         """

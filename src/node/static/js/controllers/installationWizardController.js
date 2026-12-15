@@ -14,7 +14,7 @@
         $scope.basicInfo = {
             hostname: '',
             dataDir: '/ethoscope_data',
-            configDir: '/etc/ethoscope'
+            configDir: '/ethoscope_data/config'
         };
 
         $scope.adminUser = {
@@ -134,14 +134,20 @@
             var hash = $location.hash();
 
             // Check for reconfigure parameter in both search and hash
+            // Reason: totalSteps must count the completion screen (step 9) in
+            // both modes. Reconfigure mode used to claim 8 steps, which made
+            // nextStep() a no-op on the last input step (Notifications): the
+            // POST succeeded but the wizard never advanced to step 9, so
+            // /setup/complete was never called and setup could not be finished.
+            // Reconfigure mode does not actually skip any step either.
+            $scope.totalSteps = 9;
+
             if ((search.reconfigure && search.reconfigure.toLowerCase() === 'true') ||
                 (hash && hash.indexOf('reconfigure=true') !== -1)) {
                 $scope.isReconfigureMode = true;
-                $scope.totalSteps = 8; // Skip basic info step in reconfigure mode
                 $scope.loadExistingConfig();
             } else {
                 $scope.isReconfigureMode = false;
-                $scope.totalSteps = 9;
             }
         };
 
@@ -360,7 +366,11 @@
                 case 2:
                     return $scope.basicInfo.dataDir && $scope.basicInfo.configDir;
                 case 3:
-                    return $scope.adminUser.username && $scope.adminUser.email && $scope.adminUser.fullname;
+                    // A PIN is required only while authentication is on: the admin
+                    // could not log in without one (issue #221). Turning
+                    // authentication on in step 7 asks for it there.
+                    return $scope.adminUser.username && $scope.adminUser.email && $scope.adminUser.fullname
+                        && (!$scope.authEnabled || ($scope.adminUser.pin && $scope.adminUser.pin.length >= 4));
                 case 4:
                     return true; // Additional users are optional
                 case 5:
@@ -369,6 +379,12 @@
                     if (!$scope.virtualSensor.enabled) return true; // If disabled, always valid
                     return $scope.virtualSensor.sensor_name && $scope.virtualSensor.location; // Name and location required when enabled
                 case 7:
+                    // Turning authentication on needs an administrator PIN, given
+                    // here unless the administrator already has one.
+                    if ($scope.isTurningAuthOn()) {
+                        var adminPin = $scope.tunnel.admin_pin || '';
+                        if (adminPin ? adminPin.length < 4 : !$scope.adminUser.pin) return false;
+                    }
                     if (!$scope.tunnel.enabled) return true; // If disabled, always valid
                     if (!$scope.tunnel.token) return false; // Token always required
                     if ($scope.tunnel.mode === 'custom' && !$scope.tunnel.custom_domain) return false; // Custom domain required for free mode
@@ -390,6 +406,8 @@
 
             $scope.isLoading = true;
             var data = {
+                data_dir: $scope.basicInfo.dataDir,
+                config_dir: $scope.basicInfo.configDir,
                 folders: {
                     results: $scope.basicInfo.dataDir + '/results',
                     video: $scope.basicInfo.dataDir + '/videos',
@@ -400,7 +418,14 @@
             $http.post('/setup/basic-info', data)
                 .then(function(response) {
                     if (response.data.result === 'success') {
-                        $scope.showMessage('Basic configuration saved successfully.', 'success');
+                        if (response.data.restart_required) {
+                            // Config files were relocated; the change only applies
+                            // after the node service restarts.
+                            $scope.showMessage(response.data.message ||
+                                'Configuration saved. Restart the node service to apply the new config location.', 'success');
+                        } else {
+                            $scope.showMessage('Basic configuration saved successfully.', 'success');
+                        }
                         $scope.nextStep();
                     } else {
                         $scope.showMessage('Error: ' + (response.data.message || 'Unknown error'), 'error');
@@ -422,6 +447,10 @@
 
             $scope.isLoading = true;
             var data = angular.copy($scope.adminUser);
+            if (!$scope.authEnabled) {
+                // The PIN field is hidden: a blank PIN keeps whatever is stored.
+                data.pin = '';
+            }
 
             $http.post('/setup/admin-user', data)
                 .then(function(response) {
@@ -575,9 +604,17 @@
         $scope.processTunnel = function() {
             $scope.isLoading = true;
 
-            $http.post('/setup/tunnel', $scope.tunnel)
+            // The administrator PIN (if any) travels with this step: the server
+            // stores it on that administrator before turning authentication on.
+            var data = angular.copy($scope.tunnel);
+            data.admin_username = $scope.adminUser.username;
+
+            $http.post('/setup/tunnel', data)
                 .then(function(response) {
                     if (response.data.result === 'success') {
+                        // PIN fields elsewhere follow the node's authentication state
+                        $scope.$root.authEnabled = !!$scope.tunnel.authentication_enabled;
+                        $scope.tunnel.admin_pin = '';
                         // Move to next step
                         $scope.nextStep();
                     } else {
@@ -860,6 +897,11 @@
         // Get full tunnel URL preview
         $scope.getTunnelPreview = function() {
             return $scope.getComputedNodeId() + '.' + $scope.getEffectiveDomain();
+        };
+
+        // True while the switch turns authentication on and the node has it off
+        $scope.isTurningAuthOn = function() {
+            return !!$scope.tunnel.authentication_enabled && !$scope.authEnabled;
         };
 
         // Check if authentication can be disabled

@@ -16,16 +16,16 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
         cache: 'pip'
 
     - name: Install linting tools
       run: |
         pip install --upgrade pip
-        pip install flake8 'ruff==0.15.11' black mypy bandit
+        pip install flake8 'ruff==0.15.11' 'black==24.10.0' mypy bandit
 
     - name: Run flake8 on device package
       run: |
@@ -55,16 +55,16 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
         cache: 'pip'
 
     - name: Install linting tools
       run: |
         pip install --upgrade pip
-        pip install flake8 'ruff==0.15.11' black mypy bandit
+        pip install flake8 'ruff==0.15.11' 'black==24.10.0' mypy bandit
 
     - name: Run flake8 on node package
       run: |
@@ -94,10 +94,10 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
         cache: 'pip'
 
     - name: Install system dependencies
@@ -106,7 +106,6 @@ jobs:
         sudo apt-get install -y \
           libopencv-dev \
           python3-opencv \
-          libatlas-base-dev \
           libcap-dev
 
     - name: Install device package with dev dependencies
@@ -142,10 +141,10 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
         cache: 'pip'
 
     - name: Install system dependencies
@@ -154,7 +153,6 @@ jobs:
         sudo apt-get install -y \
           libopencv-dev \
           python3-opencv \
-          libatlas-base-dev \
           libcap-dev
 
     - name: Install node package with dev dependencies
@@ -190,10 +188,10 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
         cache: 'pip'
 
     - name: Install bandit
@@ -245,14 +243,18 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v4
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
 
     - name: Install pip-audit
       run: |
-        pip install --upgrade pip
+        # setuptools is upgraded too: the runner ships 79.0.1, which pip-audit
+        # flags as PYSEC-2026-3447 (fixed in 83.0.0). It is the ambient build
+        # tool rather than a declared dependency, so patch it instead of
+        # suppressing the finding.
+        pip install --upgrade pip setuptools
         pip install pip-audit
 
     - name: Check device package dependencies

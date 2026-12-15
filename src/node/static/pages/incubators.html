@@ -26,9 +26,28 @@
     </label>
 </div>
 
+<!-- Offline ethoscopes are hidden from the occupancy lists by default: they are
+     placed by where they last ran, which may be months old. -->
+<div class="alert alert-neutral" style="background-color:#f2f2f2;">
+    <label class="toggle-check">Show offline ethoscopes, where they were last seen
+        <input name="showOffline" type="checkbox" class="toggle-check-input" ng-model="showOffline" ng-checked="false">
+        <span class="toggle-check-text"></span>
+    </label>
+</div>
+
+<!-- Discovered-but-unadopted WiFi units -->
+<div class="alert alert-info" ng-if="discoveredUnbound().length > 0" ng-cloak style="margin-top: 10px;">
+    <i class="fa fa-wifi"></i>
+    {{discoveredUnbound().length}} smart incubator(s) discovered on the network:
+    <strong>{{discoveredUnboundNames()}}</strong>.
+    They appear highlighted below — use <i class="fa fa-plus-circle" style="color:#5cb85c;"></i>
+    <strong>Add &amp; bind</strong> to adopt one.
+</div>
+
 <!-- INCUBATORS TABLE -->
-<table class="table table-striped" ng-cloak>
+<table class="table incubator-table" ng-cloak>
     <thead>
+        <th style="width:1%;" title="Ethoscopes inside"><i class="fa fa-microchip"></i></th>
         <th>
             <a href="#" ng-click="sortType = 'name'; sortReverse = !sortReverse">
                 Name
@@ -37,10 +56,10 @@
             </a>
         </th>
         <th>
-            <a href="#" ng-click="sortType = 'location'; sortReverse = !sortReverse">
-                Location
-                <span ng-show="sortType == 'location' && !sortReverse" class="fa fa-caret-down"></span>
-                <span ng-show="sortType == 'location' && sortReverse" class="fa fa-caret-up"></span>
+            <a href="#" ng-click="sortType = 'type'; sortReverse = !sortReverse">
+                Type
+                <span ng-show="sortType == 'type' && !sortReverse" class="fa fa-caret-down"></span>
+                <span ng-show="sortType == 'type' && sortReverse" class="fa fa-caret-up"></span>
             </a>
         </th>
         <th>
@@ -57,7 +76,7 @@
                 <span ng-show="sortType == 'lights_on' && sortReverse" class="fa fa-caret-up"></span>
             </a>
         </th>
-        <th>Sensor</th>
+        <th title="Current readings from the linked unit or the incubator's sensor">Live</th>
         <th>
             <a href="#" ng-click="sortType = 'active'; sortReverse = !sortReverse">
                 Status
@@ -68,16 +87,42 @@
         <th>Actions</th>
     </thead>
     <tbody>
-        <tr ng-repeat="incubator in incubatorFilter(incubators, searchText, showAll) | orderBy:sortType:sortReverse">
+        <tr ng-repeat-start="incubator in incubatorFilter(incubators, searchText, showAll) | orderBy:sortPredicate():sortReverse"
+            ng-class="{'incubator-row-alt': $odd}">
+            <td>
+                <!-- Expander: what is inside this incubator, on the same page. -->
+                <a href="" ng-click="toggleExpanded(incubator)"
+                   title="{{isExpanded(incubator) ? 'Hide' : 'Show'}} the ethoscopes in {{incubator.name}}"
+                   style="white-space:nowrap; color:inherit;">
+                    <i class="fa" ng-class="isExpanded(incubator) ? 'fa-caret-down' : 'fa-caret-right'"></i>
+                    <span class="badge"
+                          ng-class="occupancyCount(incubator) ? 'badge-secondary' : 'badge-light'">
+                        {{occupancyCount(incubator)}}
+                    </span>
+                </a>
+            </td>
             <td>
                 <span ng-style="{'color': incubator.active ? 'inherit' : 'grey'}">
                     <i class="fa fa-thermometer-half"></i>
                     {{incubator.name}}
                 </span>
+                <!-- Where a shoe box sits. The room itself is not shown: it is
+                     rarely what anyone needs from this table. -->
+                <span class="text-muted" ng-if="hasParent(incubator)"
+                      style="font-size:0.9em;" title="This shoe box is kept inside {{incubator.parent}}">
+                    <i class="fa fa-box-open"></i> in {{incubator.parent}}
+                </span>
             </td>
             <td>
-                <span ng-style="{'color': incubator.active ? 'inherit' : 'grey'}">
-                    {{incubator.location || '—'}}
+                <span class="badge"
+                      ng-class="{'badge-info': incubatorType(incubator) === 'smart',
+                                 'badge-secondary': incubatorType(incubator) === 'normal',
+                                 'badge-warning': incubatorType(incubator) === 'virtual'}"
+                      title="{{incubatorTypeTitle(incubatorType(incubator))}}">
+                    <i class="fa" ng-class="{'fa-wifi': incubatorType(incubator) === 'smart',
+                                             'fa-thermometer-half': incubatorType(incubator) === 'normal',
+                                             'fa-box': incubatorType(incubator) === 'virtual'}"></i>
+                    {{incubatorType(incubator)}}
                 </span>
             </td>
             <td>
@@ -86,26 +131,70 @@
                 </span>
             </td>
             <td>
-                <span ng-if="incubator.lights_on && incubator.lights_off"
-                      ng-style="{'color': incubator.active ? 'inherit' : 'grey'}">
-                    <i class="fa fa-sun"></i>
-                    {{formatTime(incubator.lights_on)}} &ndash; {{formatTime(incubator.lights_off)}}
-                    <span ng-if="incubator.light_period_minutes && incubator.light_period_minutes !== 1440"
-                          style="font-size: 0.85em; color: #888; margin-left: 4px;"
-                          title="Cycle length">
-                        T{{incubator.light_period_minutes / 60}}h
-                    </span>
-                </span>
+                <!-- First line: what the lights are doing now and when they
+                     next change. Second line: the regime that says so. -->
+                <div ng-if="incubator.lights_on && incubator.lights_off"
+                     ng-style="{'color': incubator.active ? 'inherit' : 'grey'}">
+                    <div ng-if="lightStatus(incubator)" style="white-space: nowrap;">
+                        <i class="fa fa-sun" ng-if="lightStatus(incubator).on"
+                           ng-style="{'color': incubator.active ? '#f0ad4e' : 'grey'}"
+                           style="width: 1.1em; text-align: center;"></i>
+                        <i class="fa fa-moon" ng-if="!lightStatus(incubator).on"
+                           ng-style="{'color': incubator.active ? '#5b6b7d' : 'grey'}"
+                           style="width: 1.1em; text-align: center;"></i>
+                        <strong>{{lightStatus(incubator).text}}</strong>
+                        <span ng-style="{'color': lightStatus(incubator).manual ? '#c77c11' : '#666'}">
+                            &middot; {{lightStatus(incubator).next}}
+                        </span>
+                    </div>
+                    <div style="font-size: 0.85em; color: #888; padding-left: 1.5em; white-space: nowrap;">
+                        <span ng-if="!isTCycleRecord(incubator)" title="Clock times, UTC">
+                            {{formatTime(incubator.lights_on)}} &ndash; {{formatTime(incubator.lights_off)}}
+                        </span>
+                        <span ng-if="isTCycleRecord(incubator)"
+                              title="ZT0: {{formatAnchor(incubator.light_cycle_anchor)}}">
+                            {{incubator.light_period_minutes / 60}} h cycle, {{tCycleLabel(incubator)}}
+                        </span>
+                        <span ng-if="isLiveOnline(liveForIncubator(incubator)) && liveForIncubator(incubator).light_level !== undefined && liveForIncubator(incubator).light_level !== null"
+                              title="Brightness of the unit's light panel right now">
+                            &middot; panel at {{liveForIncubator(incubator).light_level}}%
+                        </span>
+                    </div>
+                </div>
                 <span ng-if="!incubator.lights_on || !incubator.lights_off" style="color: grey;">
                     —
                 </span>
             </td>
             <td>
-                <span ng-if="getSensorForIncubator(incubator.name)" ng-style="{'color': incubator.active ? 'inherit' : 'grey'}">
-                    <i class="fa fa-temperature-quarter"></i>
-                    {{getSensorForIncubator(incubator.name).name || getSensorForIncubator(incubator.name).ip}}
+                <!-- Live readings from the bound WiFi unit (monitor-only) -->
+                <span ng-if="isLiveOnline(liveForIncubator(incubator))" title="Live readings from the linked unit">
+                    <i class="fa fa-circle" style="color:#5cb85c; font-size:0.6em; vertical-align:middle;"></i>
+                    {{liveForIncubator(incubator).temperature | number:1}}&deg;C
+                    <span ng-if="liveForIncubator(incubator).peltier_dir && liveForIncubator(incubator).peltier_dir !== 'off'"
+                          style="font-size:0.85em; color:#888;">
+                        · {{liveForIncubator(incubator).peltier_dir}}
+                    </span>
                 </span>
-                <span ng-if="!getSensorForIncubator(incubator.name)" style="color: grey;">
+                <span ng-if="incubator.hostname && !isLiveOnline(liveForIncubator(incubator))"
+                      style="color:#d9534f;" title="Linked unit not responding">
+                    <i class="fa fa-circle" style="font-size:0.6em; vertical-align:middle;"></i> offline
+                </span>
+                <!-- No linked unit: an ordinary incubator is measured by its own
+                     sensor, so show what that sensor reads rather than its name. -->
+                <span ng-if="!incubator.hostname && sensorReading(incubator)"
+                      ng-style="{'color': incubator.active ? 'inherit' : 'grey'}"
+                      title="{{sensorReading(incubator).name}} — {{sensorReading(incubator).status}}{{sensorLightTitle(incubator)}}">
+                    <i class="fa fa-circle"
+                       ng-style="{'color': sensorReading(incubator).status === 'online' ? '#5cb85c' : '#d9534f'}"
+                       style="font-size:0.6em; vertical-align:middle;"></i>
+                    {{sensorReading(incubator).temperature | number:1}}&deg;C
+                    <span ng-if="sensorReading(incubator).humidity !== undefined && sensorReading(incubator).humidity !== null"
+                          style="font-size:0.85em; color:#888;" title="Relative humidity">
+                        · {{sensorReading(incubator).humidity | number:0}}%
+                    </span>
+                </span>
+                <span ng-if="!incubator.hostname && !sensorReading(incubator)" style="color: grey;"
+                      title="No linked unit and no sensor reporting from this incubator">
                     —
                 </span>
             </td>
@@ -114,6 +203,20 @@
                 <span ng-if="!incubator.active" class="fa fa-times-circle" title="Inactive"></span>
             </td>
             <td>
+                <!-- Manual light control, smart units only. Holds until the
+                     schedule next flips on/off; the undo arrow resumes earlier. -->
+                <a href="" ng-if="isSmart(incubator) && isLiveOnline(liveForIncubator(incubator))"
+                   ng-click="toggleIncubatorLight(incubator)"
+                   title="{{lightIsOn(incubator) ? 'Switch the lights off now' : 'Switch the lights on now'}} — held until the next scheduled transition"
+                   style="margin-right: 10px;">
+                    <span class="fa fa-power-off"></span>
+                </a>
+                <a href="" ng-if="lightIsManual(incubator)"
+                   ng-click="setIncubatorLight(incubator, null)"
+                   title="Manual override active — resume the light schedule now"
+                   style="margin-right: 10px;">
+                    <span class="fa fa-clock-rotate-left"></span>
+                </a>
                 <a data-toggle="modal" data-target="#incubatorModal" ng-click="editIncubator(incubator)" href="" title="Edit Incubator">
                     <span class="fa fa-edit"></span>
                 </a>
@@ -122,8 +225,126 @@
                 </a>
             </td>
         </tr>
+
+        <!-- Hidden detail row: the ethoscopes inside this incubator. A device is
+             placed by its current run while tracking, and by the last run the node
+             recorded otherwise — those older placements are greyed out. -->
+        <tr ng-repeat-end ng-class="{'incubator-row-alt': $odd}">
+            <td colspan="8" class="incubator-details-cell">
+                <div ng-if="isExpanded(incubator)" class="incubator-details">
+
+                    <div ng-repeat="device in devicesIn(incubator) track by device.id"
+                         class="occupant"
+                         ng-style="{'opacity': device.source === 'current' ? 1 : 0.6}">
+                        <a href="#!/ethoscope/{{device.id}}" class="occupant-name">
+                            <i class="fa fa-microchip"></i> {{device.name}}
+                        </a>
+                        <span class="badge"
+                              ng-class="{'badge-success': isDeviceRunning(device),
+                                         'badge-light': isDeviceOffline(device),
+                                         'badge-secondary': !isDeviceRunning(device) && !isDeviceOffline(device)}">
+                            {{device.status}}
+                        </span>
+                        <span class="text-muted" ng-if="device.user">{{device.user}}</span>
+                        <span class="text-muted occupant-when">{{placementLabel(device)}}</span>
+                    </div>
+
+                    <!-- Shoe boxes kept inside this incubator, with their own contents -->
+                    <div ng-repeat="box in boxesIn(incubator) track by box.key" class="occupant-box">
+                        <div class="text-muted">
+                            <i class="fa fa-box"></i> {{box.name}}
+                            <span ng-if="box.record.lights_on && box.record.lights_off">
+                                — <i class="fa fa-sun"></i>
+                                <span ng-if="!isTCycleRecord(box.record)">{{formatTime(box.record.lights_on)}}&ndash;{{formatTime(box.record.lights_off)}}</span>
+                                <span ng-if="isTCycleRecord(box.record)"
+                                      title="ZT0: {{formatAnchor(box.record.light_cycle_anchor)}}">{{tCycleLabel(box.record)}}</span>
+                            </span>
+                            <span ng-if="!visibleDevices(box.devices).length">— empty</span>
+                        </div>
+                        <div ng-repeat="device in visibleDevices(box.devices) track by device.id"
+                             class="occupant occupant-nested"
+                             ng-style="{'opacity': device.source === 'current' ? 1 : 0.6}">
+                            <a href="#!/ethoscope/{{device.id}}" class="occupant-name">
+                                <i class="fa fa-microchip"></i> {{device.name}}
+                            </a>
+                            <span class="badge"
+                                  ng-class="{'badge-success': isDeviceRunning(device),
+                                             'badge-light': isDeviceOffline(device),
+                                             'badge-secondary': !isDeviceRunning(device) && !isDeviceOffline(device)}">
+                                {{device.status}}
+                            </span>
+                            <span class="text-muted" ng-if="device.user">{{device.user}}</span>
+                            <span class="text-muted occupant-when">{{placementLabel(device)}}</span>
+                        </div>
+                    </div>
+
+                    <div class="text-muted" ng-if="!occupancyCount(incubator) && !boxesIn(incubator).length">
+                        No ethoscopes recorded in this incubator.
+                    </div>
+                    <div class="text-muted" ng-if="hiddenOfflineCount(incubator)">
+                        <i class="fa fa-eye-slash"></i>
+                        {{hiddenOfflineCount(incubator)}} offline ethoscope(s) hidden —
+                        use the <em>show offline</em> toggle above.
+                    </div>
+                </div>
+            </td>
+        </tr>
+
+        <!-- Discovered smart units not yet adopted into a record. They appear here
+             spontaneously (mDNS); "Add & bind" creates a smart record bound to the unit. -->
+        <tr ng-repeat="unit in discoveredUnbound() | orderBy:nameSortKey" style="background-color:#f0f8ff;">
+            <td></td>
+            <td>
+                <i class="fa fa-wifi" style="color:#5bc0de;"></i>
+                {{unit.name || unit.hostname}}
+            </td>
+            <td>
+                <span class="badge badge-info" title="Discovered smart incubator, not yet adopted">
+                    <i class="fa fa-wifi"></i> smart (new)
+                </span>
+            </td>
+            <td><span style="color:grey;">—</span></td>
+            <td>
+                <span ng-if="unit.lights_on !== undefined && unit.lights_off !== undefined" style="color:#888;">
+                    <i class="fa fa-sun"></i>
+                    {{minutesToTime(unit.lights_on)}} &ndash; {{minutesToTime(unit.lights_off)}}
+                </span>
+                <span ng-if="unit.lights_on === undefined || unit.lights_off === undefined" style="color:grey;">—</span>
+            </td>
+            <td>
+                <span title="Live readings from the discovered unit">
+                    <i class="fa fa-circle" style="color:#5cb85c; font-size:0.6em; vertical-align:middle;"></i>
+                    {{unit.temperature | number:1}}&deg;C
+                    <span ng-if="unit.set_temp !== undefined && unit.set_temp !== null" style="font-size:0.85em; color:#888;">
+                        &rarr; {{unit.set_temp | number:1}}&deg;C
+                    </span>
+                    <span ng-if="unit.light_level !== undefined && unit.light_level !== null"
+                          style="font-size:0.85em; color:#888;" title="Light level">
+                        · light {{unit.light_level}}%
+                    </span>
+                </span>
+            </td>
+            <td><span style="color:grey;">—</span></td>
+            <td>
+                <a href="" ng-click="adoptDiscovered(unit)" title="Add this smart incubator and bind it">
+                    <span class="fa fa-plus-circle" style="color:#5cb85c;"></span> Add &amp; bind
+                </a>
+            </td>
+        </tr>
     </tbody>
 </table>
+
+<!-- Ethoscopes that never recorded an incubator at all. Devices whose recorded
+     incubator no longer exists are simply not shown: deleting an incubator is a
+     normal thing to do, and its old runs are not a problem to report. -->
+<div class="alert alert-neutral" style="background-color:#f2f2f2;"
+     ng-if="visibleDevices(unplacedDevices).length" ng-cloak>
+    <i class="fa fa-map-marker-alt"></i>
+    <strong>{{visibleDevices(unplacedDevices).length}} ethoscope(s) have never recorded an incubator:</strong>
+    <span ng-repeat="device in visibleDevices(unplacedDevices) track by device.id">
+        <a href="#!/ethoscope/{{device.id}}">{{device.name}}</a><span ng-if="!$last">, </span>
+    </span>
+</div>
 
 <!-- Add/Edit Incubator Modal -->
 <div class="modal fade" id="incubatorModal" tabindex="-1" role="dialog" aria-labelledby="incubatorModalLabel" aria-hidden="true">
@@ -157,11 +378,61 @@
                         <div class="col-md-6">
                             <div class="form-group">
                                 <label class="form-label">Location</label>
-                                <input type="text"
+                                <!-- A shoe box kept inside an incubator is wherever
+                                     that incubator is: shown read-only, not editable. -->
+                                <div ng-if="hasParent(selectedIncubator)"
+                                     class="form-control-plaintext" style="padding-top:7px;">
+                                    {{parentLocation(selectedIncubator) || '—'}}
+                                    <small class="text-muted">
+                                        inherited from {{selectedIncubator.parent}}
+                                    </small>
+                                </div>
+                                <input ng-if="!hasParent(selectedIncubator)"
+                                       type="text"
                                        class="form-control"
                                        name="location"
                                        ng-model="selectedIncubator.location"
                                        placeholder="Room 101">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="row">
+                        <div class="col-md-6">
+                            <div class="form-group">
+                                <label class="form-label">Category</label>
+                                <!-- Smart units are firmware-backed (light + temperature); the
+                                     category is set by binding a unit and shown read-only here. -->
+                                <div ng-if="isSmart(selectedIncubator)" class="form-control-plaintext" style="padding-top:7px;">
+                                    <span class="badge badge-info"><i class="fa fa-wifi"></i> smart</span>
+                                    <small class="text-muted">firmware-backed: light &amp; temperature control</small>
+                                </div>
+                                <!-- Manual categories: normal (permanent) or virtual (short-lived shoe-box). -->
+                                <select ng-if="!isSmart(selectedIncubator)"
+                                        class="form-control"
+                                        name="type"
+                                        ng-model="selectedIncubator.type"
+                                        ng-change="onTypeChanged()">
+                                    <option value="normal">Normal — manual, light only</option>
+                                    <option value="virtual">Virtual — short-lived "shoe box"</option>
+                                </select>
+                            </div>
+                        </div>
+                        <!-- A shoe box has to sit somewhere: inside a proper
+                             incubator, or (default) out in the room. -->
+                        <div class="col-md-6" ng-if="isVirtual(selectedIncubator)">
+                            <div class="form-group">
+                                <label class="form-label">Sits inside</label>
+                                <select class="form-control"
+                                        name="parent"
+                                        ng-model="selectedIncubator.parent">
+                                    <option value="Room">— Room (not inside an incubator) —</option>
+                                    <option ng-repeat="candidate in parentCandidates()"
+                                            value="{{candidate}}">{{candidate}}</option>
+                                </select>
+                                <small class="form-text text-muted">
+                                    The physical incubator this shoe box is kept in.
+                                </small>
                             </div>
                         </div>
                     </div>
@@ -190,20 +461,37 @@
                         </div>
                     </div>
 
-                    <!-- Light Regime Section -->
+                    <!-- Light Regime Section. The On/Off toggle is a UI-only flag
+                         (selectedIncubator.light_regime): OFF means constant
+                         darkness (DD) and the save sends empty lights on/off,
+                         which is how the node and firmware express "no light
+                         control". The schedule fields are hidden while OFF. -->
                     <div class="row" style="border-top: 1px solid #eee; padding-top: 15px; margin-top: 10px;">
-                        <div class="col-12">
-                            <label class="form-label" style="font-weight: bold;">
+                        <div class="col-12" style="display: flex; align-items: center; justify-content: space-between;">
+                            <label class="form-label" style="font-weight: bold; margin: 0;">
                                 <i class="fa fa-sun"></i> Light Regime (LD Cycle)
                             </label>
-                            <small class="form-text text-muted" style="margin-top: -5px; margin-bottom: 10px;">
-                                <span ng-if="selectedIncubator.light_period_hours == 24 || !selectedIncubator.light_period_hours">
+                            <label class="toggle-check toggle-check-onoff" style="margin: 0;">
+                                <input type="checkbox"
+                                       class="toggle-check-input"
+                                       name="light_regime"
+                                       ng-model="selectedIncubator.light_regime"
+                                       ng-change="onLightRegimeToggled()"
+                                       ng-disabled="isIncubatorLocked()">
+                                <span class="toggle-check-text"></span>
+                            </label>
+                        </div>
+                        <div class="col-12">
+                            <small class="form-text text-muted" style="margin-bottom: 10px;">
+                                <span ng-if="!selectedIncubator.light_regime">
+                                    No light regime: the incubator stays in constant darkness (DD).
+                                </span>
+                                <span ng-if="selectedIncubator.light_regime && (selectedIncubator.light_period_hours == 24 || !selectedIncubator.light_period_hours)">
                                     24 h cycle: lights on/off are wall-clock times (UTC). Experiments will not start if the device clock is out of sync.
                                 </span>
-                                <span ng-if="selectedIncubator.light_period_hours && selectedIncubator.light_period_hours != 24">
-                                    T-cycle: lights on/off are offsets from the cycle anchor (ZT0). All devices in this incubator share the same anchor so they stay phase-locked.
+                                <span ng-if="selectedIncubator.light_regime && selectedIncubator.light_period_hours && selectedIncubator.light_period_hours != 24">
+                                    {{selectedIncubator.light_period_hours}} h cycle: the lights come on at ZT0 and every {{selectedIncubator.light_period_hours}} h after it. Everything in this incubator shares that ZT0, so it stays in phase.
                                 </span>
-                                Leave times empty for no light control.
                             </small>
                         </div>
 
@@ -219,6 +507,9 @@
                             </div>
                         </div>
 
+                        <!-- Schedule body: only meaningful while a light regime is set. -->
+                        <div class="col-12" ng-if="selectedIncubator.light_regime">
+                        <div class="row">
                         <div class="col-md-3">
                             <div class="form-group">
                                 <label class="form-label">Period (hours)</label>
@@ -228,12 +519,13 @@
                                        ng-model="selectedIncubator.light_period_hours"
                                        min="1"
                                        max="48"
-                                       step="1"
+                                       step="0.5"
                                        placeholder="24"
+                                       ng-change="onPeriodChanged()"
                                        ng-disabled="isIncubatorLocked()">
                             </div>
                         </div>
-                        <div class="col-md-3">
+                        <div class="col-md-3" ng-if="!isTCycle(selectedIncubator)">
                             <div class="form-group">
                                 <label class="form-label">Lights On</label>
                                 <input type="time"
@@ -244,7 +536,7 @@
                                        ng-disabled="isIncubatorLocked()">
                             </div>
                         </div>
-                        <div class="col-md-3">
+                        <div class="col-md-3" ng-if="!isTCycle(selectedIncubator)">
                             <div class="form-group">
                                 <label class="form-label">Lights Off</label>
                                 <input type="time"
@@ -255,45 +547,324 @@
                                        ng-disabled="isIncubatorLocked()">
                             </div>
                         </div>
+                        <div class="col-md-3" ng-if="isTCycle(selectedIncubator)">
+                            <div class="form-group">
+                                <label class="form-label">Light (hours)</label>
+                                <input type="number"
+                                       class="form-control"
+                                       name="light_hours"
+                                       ng-model="selectedIncubator.light_hours"
+                                       min="0.25"
+                                       max="23.75"
+                                       step="0.25"
+                                       ng-change="updateCyclePlot()"
+                                       ng-disabled="isIncubatorLocked()"
+                                       title="How long the lights stay on in each cycle, starting at ZT0">
+                            </div>
+                        </div>
+                        <div class="col-md-3" ng-if="isTCycle(selectedIncubator)">
+                            <div class="form-group">
+                                <label class="form-label">Dark (hours)</label>
+                                <input type="number"
+                                       class="form-control"
+                                       ng-value="darkHours(selectedIncubator)"
+                                       readonly
+                                       tabindex="-1"
+                                       title="The rest of the cycle">
+                            </div>
+                        </div>
                         <div class="col-md-3">
                             <div class="form-group">
-                                <label class="form-label">Preview</label>
+                                <label class="form-label" for="maxLight">Max brightness (%)</label>
+                                <input type="number"
+                                       class="form-control"
+                                       id="maxLight"
+                                       name="max_light"
+                                       ng-model="selectedIncubator.max_light"
+                                       min="0"
+                                       max="100"
+                                       ng-disabled="isIncubatorLocked()"
+                                       title="Peak panel-LED level (0-100%)">
+                            </div>
+                        </div>
+
+                        <!-- ZT0 and the cycle drawn against the clock (non-24 h only) -->
+                        <div class="col-12" ng-if="isTCycle(selectedIncubator)" style="margin-top: 10px;">
+                            <div class="form-group">
+                                <label class="form-label" for="cycleAnchor">First lights-on (ZT0), UTC</label>
+                                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+                                    <input type="datetime-local"
+                                           class="form-control"
+                                           id="cycleAnchor"
+                                           name="anchor_date"
+                                           style="width: auto;"
+                                           ng-model="selectedIncubator.anchor_date"
+                                           ng-model-options="{timezone: 'UTC'}"
+                                           ng-change="updateCyclePlot()"
+                                           ng-disabled="isIncubatorLocked()">
+                                    <button type="button" class="btn btn-sm btn-outline-secondary"
+                                            ng-click="setAnchor('today')"
+                                            ng-disabled="isIncubatorLocked()"
+                                            title="Start the cycle from today's usual lights-on">
+                                        Today {{formatTime(selectedIncubator.lights_on) || '09:00'}}
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary"
+                                            ng-click="setAnchor('tomorrow')"
+                                            ng-disabled="isIncubatorLocked()"
+                                            title="Start the cycle from tomorrow's usual lights-on">
+                                        Tomorrow {{formatTime(selectedIncubator.lights_on) || '09:00'}}
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary"
+                                            ng-click="setAnchor('now')"
+                                            ng-disabled="isIncubatorLocked()"
+                                            title="Start the cycle now">
+                                        Now
+                                    </button>
+                                </div>
+                                <small class="form-text text-muted">
+                                    Cannot be changed while a device is running here.
+                                </small>
+                            </div>
+
+                            <div class="cycle-plot" ng-if="cyclePlot">
+                                <svg ng-attr-view_box="0 0 {{cyclePlot.width}} {{cyclePlot.height}}"
+                                     style="width: 100%; height: auto; display: block;"
+                                     role="img" aria-label="Light cycle drawn against clock time">
+                                    <text ng-repeat="t in cyclePlot.axis track by $index"
+                                          ng-attr-x="{{t.x}}" y="11" text-anchor="middle"
+                                          font-size="10" fill="#777">{{t.label}}</text>
+                                    <g ng-repeat="row in cyclePlot.rows track by $index">
+                                        <text x="0" ng-attr-y="{{row.y + 11}}" font-size="10"
+                                              ng-attr-fill="{{row.today ? '#222' : '#777'}}"
+                                              ng-attr-font-weight="{{row.today ? 'bold' : 'normal'}}">{{row.label}}</text>
+                                        <rect ng-attr-x="{{cyclePlot.left}}" ng-attr-y="{{row.y}}"
+                                              ng-attr-width="{{cyclePlot.plotWidth}}" ng-attr-height="{{cyclePlot.rowHeight}}"
+                                              fill="#39424e"></rect>
+                                        <rect ng-repeat="bar in row.bars track by $index"
+                                              ng-attr-x="{{bar.x}}" ng-attr-y="{{row.y}}"
+                                              ng-attr-width="{{bar.w}}" ng-attr-height="{{cyclePlot.rowHeight}}"
+                                              fill="#f4c542" ng-attr-fill-opacity="{{bar.before ? 0.35 : 1}}"></rect>
+                                        <line ng-repeat="x in cyclePlot.grid track by $index"
+                                              ng-attr-x1="{{x}}" ng-attr-x2="{{x}}"
+                                              ng-attr-y1="{{row.y}}" ng-attr-y2="{{row.y + cyclePlot.rowHeight}}"
+                                              stroke="#fff" stroke-opacity="0.25" stroke-width="1"></line>
+                                        <path ng-if="row.zt0 !== null"
+                                              ng-attr-d="M {{row.zt0 - 5}} {{row.y - 1}} L {{row.zt0 + 5}} {{row.y - 1}} L {{row.zt0}} {{row.y + 7}} Z"
+                                              fill="#d9534f"></path>
+                                        <line ng-if="row.now !== null"
+                                              ng-attr-x1="{{row.now}}" ng-attr-x2="{{row.now}}"
+                                              ng-attr-y1="{{row.y - 2}}" ng-attr-y2="{{row.y + cyclePlot.rowHeight + 2}}"
+                                              stroke="#1f8fff" stroke-width="2"></line>
+                                    </g>
+                                </svg>
+                                <small class="form-text text-muted">
+                                    One row per clock day (UTC).
+                                    <span style="color: #b8900f;">&#9632;</span> lights on
+                                    &nbsp;<span style="color: #39424e;">&#9632;</span> lights off
+                                    &nbsp;<span style="color: #d9534f;">&#9660;</span> ZT0
+                                    &nbsp;<span style="color: #1f8fff;">&#10073;</span> now
+                                    <span ng-if="cyclePlot.hasBefore">&nbsp; Pale: the same cycle run backwards from ZT0.</span>
+                                    <br>{{cyclePlot.summary}}
+                                </small>
+                                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px;">
+                                    <label class="form-label" for="plotDays" style="margin: 0;">Show</label>
+                                    <input type="number" class="form-control" id="plotDays"
+                                           style="width: 80px;" min="1" max="120" step="1"
+                                           placeholder="{{cyclePlot.days}}"
+                                           ng-model="selectedIncubator.plot_days"
+                                           ng-change="updateCyclePlot()">
+                                    <label class="form-label" for="plotFrom" style="margin: 0;">days from</label>
+                                    <input type="date" class="form-control" id="plotFrom"
+                                           style="width: auto;"
+                                           ng-model="selectedIncubator.plot_from"
+                                           ng-model-options="{timezone: 'UTC'}"
+                                           ng-change="updateCyclePlot()"
+                                           title="First day drawn. Leave empty to start today, or at ZT0 when that is within a week.">
+                                    <button type="button" class="btn btn-sm btn-outline-secondary"
+                                            ng-click="printCyclePlot()"
+                                            title="Open a printable sheet of this picture, for the incubator door. Choose 'Save as PDF' in the print dialog to keep a file.">
+                                        <i class="fa fa-print"></i> Print
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="alert alert-warning" style="padding: 6px 10px; margin-top: 8px;"
+                                 ng-if="cycleProblem(selectedIncubator)">
+                                {{cycleProblem(selectedIncubator)}}
+                            </div>
+                        </div>
+
+                        <!-- Crepuscular lighting toggle: master switch for the
+                             smoothstep S-curve fade. When OFF, transitions are
+                             hard on/off (default, preserves legacy behaviour);
+                             when ON, the daemon and the smart-incubator firmware
+                             ramp brightness along a sunset-like curve over the
+                             configured fade-in/fade-out durations. -->
+                        <div class="col-12" style="margin-top: 10px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between;">
+                                <label class="form-label" style="margin: 0;">
+                                    <i class="fa fa-sun"></i>
+                                    <strong>Crepuscular lighting</strong>
+                                </label>
+                                <label class="toggle-check toggle-check-onoff" style="margin: 0;">
+                                    <input type="checkbox"
+                                           class="toggle-check-input"
+                                           name="crepuscular"
+                                           ng-model="selectedIncubator.crepuscular"
+                                           ng-disabled="isIncubatorLocked()">
+                                    <span class="toggle-check-text"></span>
+                                </label>
+                            </div>
+                            <small class="form-text text-muted">
+                                Smooth sunset-/sunrise-like ramps along an S-curve.
+                                <span ng-if="!selectedIncubator.crepuscular">When off, transitions are instant on/off.</span>
+                            </small>
+                        </div>
+
+                        <!-- Smart-incubator panel LED fade timing (crepuscular only) -->
+                        <div class="col-md-6" style="margin-top: 10px;" ng-if="selectedIncubator.crepuscular">
+                            <div class="form-group">
+                                <label class="form-label" for="fadeInSeconds">Fade-in (s)</label>
+                                <input type="number"
+                                       class="form-control"
+                                       id="fadeInSeconds"
+                                       name="fade_in_seconds"
+                                       ng-model="selectedIncubator.fade_in_seconds"
+                                       min="0"
+                                       max="3600"
+                                       ng-disabled="isIncubatorLocked()">
+                                <small class="form-text text-muted">
+                                    Time to ramp the panel LED from 0% to max at sunrise.
+                                </small>
+                            </div>
+                        </div>
+                        <div class="col-md-6" style="margin-top: 10px;" ng-if="selectedIncubator.crepuscular">
+                            <div class="form-group">
+                                <label class="form-label" for="fadeOutSeconds">Fade-out (s)</label>
+                                <input type="number"
+                                       class="form-control"
+                                       id="fadeOutSeconds"
+                                       name="fade_out_seconds"
+                                       ng-model="selectedIncubator.fade_out_seconds"
+                                       min="0"
+                                       max="3600"
+                                       ng-disabled="isIncubatorLocked()">
+                                <small class="form-text text-muted">
+                                    Time to ramp the panel LED back to 0% at sunset.
+                                </small>
+                            </div>
+                        </div>
+                        </div><!-- /.row schedule body -->
+                        </div><!-- /.col-12 light_regime -->
+                    </div>
+
+                    <!-- Temperature control — smart units only (Peltier-backed). -->
+                    <div class="row" ng-if="isSmart(selectedIncubator)"
+                         style="border-top: 1px solid #eee; padding-top: 15px; margin-top: 10px;">
+                        <div class="col-12">
+                            <label class="form-label" style="font-weight: bold;">
+                                <i class="fa fa-temperature-half"></i> Temperature
+                            </label>
+                            <small class="form-text text-muted" style="margin-top: -5px; margin-bottom: 10px;">
+                                Target temperature pushed to the unit's Peltier controller. The Peltier is
+                                enabled automatically while a setpoint is set. Humidity control is not supported.
+                            </small>
+                        </div>
+                        <div class="col-md-4">
+                            <div class="form-group">
+                                <label class="form-label" for="setTemp">Target temperature (&deg;C)</label>
+                                <input type="number"
+                                       class="form-control"
+                                       id="setTemp"
+                                       name="set_temp"
+                                       ng-model="selectedIncubator.set_temp"
+                                       min="5"
+                                       max="45"
+                                       step="0.5"
+                                       placeholder="25">
+                            </div>
+                        </div>
+                        <div class="col-md-8">
+                            <div class="form-group">
+                                <label class="form-label">Live</label>
                                 <div class="form-control-plaintext" style="padding-top: 7px;">
-                                    <span ng-if="selectedIncubator.lights_on && selectedIncubator.lights_off">
-                                        <i class="fa fa-sun" style="color: #f0ad4e;"></i>
-                                        {{formatTime(selectedIncubator.lights_on)}} &ndash; {{formatTime(selectedIncubator.lights_off)}}
-                                        <span ng-if="selectedIncubator.light_period_hours && selectedIncubator.light_period_hours != 24"
-                                              style="font-size: 0.85em; color: #888;">
-                                            T{{selectedIncubator.light_period_hours}}h
+                                    <span ng-if="isLiveOnline(liveForIncubator(selectedIncubator))">
+                                        <i class="fa fa-circle" style="color:#5cb85c; font-size:0.6em; vertical-align:middle;"></i>
+                                        Now {{liveForIncubator(selectedIncubator).temperature | number:1}}&deg;C,
+                                        humidity {{liveForIncubator(selectedIncubator).humidity | number:0}}%
+                                        <span ng-if="liveForIncubator(selectedIncubator).peltier_dir && liveForIncubator(selectedIncubator).peltier_dir !== 'off'">
+                                            · Peltier {{liveForIncubator(selectedIncubator).peltier_dir}}
                                         </span>
                                     </span>
-                                    <span ng-if="!selectedIncubator.lights_on || !selectedIncubator.lights_off" style="color: grey;">
-                                        No light regime set
+                                    <span ng-if="!isLiveOnline(liveForIncubator(selectedIncubator))" style="color:grey;">
+                                        Unit offline — setpoint will be pushed when it reconnects.
                                     </span>
                                 </div>
                             </div>
                         </div>
+                    </div>
 
-                        <!-- Cycle phase / anchor (T-cycles only) -->
-                        <div class="col-12"
-                             ng-if="selectedIncubator.light_period_hours && selectedIncubator.light_period_hours != 24"
-                             style="margin-top: 10px;">
-                            <div class="form-group" style="display: flex; align-items: center; gap: 12px;">
-                                <label class="form-label" style="margin: 0;">Cycle anchor (ZT0):</label>
-                                <span style="font-family: monospace;">
-                                    {{formatAnchor(selectedIncubator.light_cycle_anchor)}}
+                    <!-- Physical unit (WiFi). Smart incubators only: normal and
+                         virtual (shoe-box) records have no firmware to link. A
+                         smart record is created by adopting a discovered unit. -->
+                    <div class="row" ng-if="isSmart(selectedIncubator)"
+                         style="border-top: 1px solid #eee; padding-top: 15px; margin-top: 10px;">
+                        <div class="col-12">
+                            <label class="form-label" style="font-weight: bold;">
+                                <i class="fa fa-wifi"></i> Physical unit (WiFi)
+                            </label>
+                            <small class="form-text text-muted" style="margin-top: -5px; margin-bottom: 10px;">
+                                The node owns the schedule and temperature, and pushes them to the firmware
+                                automatically on every save (a 60 s reconciler re-pushes on drift).
+                            </small>
+                        </div>
+
+                        <!-- Bound: show the linked unit + a single Unlink action. -->
+                        <div class="col-12" ng-if="selectedIncubator.hostname">
+                            <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+                                <span>
+                                    <i class="fa fa-wifi" style="color:#5cb85c;"></i>
+                                    Linked to <strong>{{selectedIncubator.hostname}}</strong>
+                                    <span ng-if="isLiveOnline(liveForIncubator(selectedIncubator))" class="text-muted">
+                                        — live {{liveForIncubator(selectedIncubator).temperature | number:1}}&deg;C,
+                                        light {{liveForIncubator(selectedIncubator).light_level}}%,
+                                        fw {{liveForIncubator(selectedIncubator).fw}}
+                                    </span>
+                                    <span ng-if="!isLiveOnline(liveForIncubator(selectedIncubator))" style="color:#d9534f;">
+                                        — offline
+                                    </span>
                                 </span>
                                 <button type="button"
-                                        class="btn btn-sm btn-outline-secondary"
-                                        ng-click="resetIncubatorAnchor()"
-                                        ng-disabled="isIncubatorLocked() || !selectedIncubator._editing"
-                                        title="Re-stamp the cycle anchor to the current moment. Use to phase-lock the cycle to 'now'.">
-                                    <i class="fa fa-rotate-right"></i> Reset to now
+                                        class="btn btn-sm btn-outline-danger"
+                                        ng-click="bindIncubator(selectedIncubator._originalName || selectedIncubator.name, null)"
+                                        ng-disabled="!selectedIncubator._editing"
+                                        title="Unlink this record from the physical unit">
+                                    <i class="fa fa-unlink"></i> Unlink
                                 </button>
                             </div>
-                            <small class="form-text text-muted">
-                                All devices started in this incubator will be phase-locked to this anchor.
-                                Editing it (or the period) requires that no device is currently running here.
+                        </div>
+
+                        <!-- Unbound: pick an unclaimed discovered unit and link it. -->
+                        <div class="col-12" ng-if="!selectedIncubator.hostname">
+                            <div class="form-group" style="display: flex; gap: 8px; align-items: center;"
+                                 ng-if="availableHostnames().length > 0">
+                                <select class="form-control" ng-model="selectedIncubator.hostname"
+                                        style="max-width: 320px;">
+                                    <option value="">— Select a discovered unit —</option>
+                                    <option ng-repeat="host in availableHostnames()" value="{{host}}">{{host}}</option>
+                                </select>
+                                <button type="button"
+                                        class="btn btn-sm btn-outline-primary"
+                                        ng-click="bindIncubator(selectedIncubator._originalName || selectedIncubator.name, selectedIncubator.hostname)"
+                                        ng-disabled="!selectedIncubator._editing || !selectedIncubator.hostname"
+                                        title="Link this record to the selected unit">
+                                    <i class="fa fa-link"></i> Link
+                                </button>
+                            </div>
+                            <small ng-if="availableHostnames().length === 0" class="form-text text-muted">
+                                No unclaimed smart incubators discovered on the network.
+                            </small>
+                            <small ng-if="!selectedIncubator._editing" class="form-text text-muted">
+                                Save the incubator first, then re-open it to link a unit.
                             </small>
                         </div>
                     </div>

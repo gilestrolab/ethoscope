@@ -12,7 +12,10 @@
 #               32 GB card (target = 30000 MiB total, ~528 MiB margin).
 #   --rename    Update /etc/sdimagename inside the image so its date
 #               prefix matches today (YYYYMMDD).
-#   --all       Equivalent to --update --shrink --rename (not --info / --fsck).
+#   --zerofree  Zero the rootfs free space so the image compresses far better
+#               (typically 30-60% smaller once zipped). Runs after --shrink.
+#   --all       Equivalent to --update --shrink --rename --zerofree
+#               (not --info / --fsck).
 #
 # Usage: sudo ./ethoscope-image.sh [flags] [path/to/image.img]
 # If no path is given, the script picks the single .img in its dir.
@@ -38,9 +41,10 @@ DO_FSCK=0
 DO_UPDATE=0
 DO_SHRINK=0
 DO_RENAME=0
+DO_ZEROFREE=0
 IMG=""
 
-usage() { sed -n '2,18p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,21p' "$0"; exit "${1:-0}"; }
 
 for arg in "$@"; do
   case "$arg" in
@@ -49,14 +53,15 @@ for arg in "$@"; do
     --update) DO_UPDATE=1 ;;
     --shrink) DO_SHRINK=1 ;;
     --rename) DO_RENAME=1 ;;
-    --all)    DO_UPDATE=1; DO_SHRINK=1; DO_RENAME=1 ;;
+    --zerofree) DO_ZEROFREE=1 ;;
+    --all)    DO_UPDATE=1; DO_SHRINK=1; DO_RENAME=1; DO_ZEROFREE=1 ;;
     -h|--help) usage 0 ;;
     -*) echo "Unknown flag: $arg" >&2; usage 1 ;;
     *)  IMG="$arg" ;;
   esac
 done
 
-(( DO_INFO || DO_FSCK || DO_UPDATE || DO_SHRINK || DO_RENAME )) || { echo "No operation requested." >&2; usage 1; }
+(( DO_INFO || DO_FSCK || DO_UPDATE || DO_SHRINK || DO_RENAME || DO_ZEROFREE )) || { echo "No operation requested." >&2; usage 1; }
 
 # Write ops require rw mount; --info alone gets ro mount.
 NEEDS_WRITE=$(( DO_UPDATE | DO_RENAME ))
@@ -128,6 +133,19 @@ detach_loop() {
   LOOP=""
 }
 
+report_fs() {
+  # How much of the rootfs is actually free. A near-zero figure means a fill file
+  # was left behind; publish-image.sh refuses to publish such an image.
+  local part="$1" total free bs
+  command -v dumpe2fs >/dev/null || return 0
+  read -r total free bs < <(dumpe2fs -h "$part" 2>/dev/null | awk -F': *' '
+    /^Block count:/ {t=$2} /^Free blocks:/ {f=$2} /^Block size:/ {b=$2}
+    END {print t, f, b}')
+  [[ -n "$total" && -n "$free" && -n "$bs" && "$total" -gt 0 ]] || return 0
+  printf '    rootfs:           %d MiB free of %d MiB (%d%% free)\n' \
+    $(( free * bs / 1048576 )) $(( total * bs / 1048576 )) $(( 100 * free / total ))
+}
+
 # --- operations -------------------------------------------------------------
 op_info() {
   echo "==> Image info"
@@ -149,6 +167,7 @@ op_info() {
   else
     printf '    /opt/ethoscope:   <not a git repo>\n'
   fi
+  report_fs "${LOOP}p2"
 }
 
 op_update() {
@@ -199,14 +218,49 @@ op_shrink() {
   sfdisk -l "$LOOP"
 }
 
+op_zerofree() {
+  # Deleted files leave their old contents behind on disk, and random garbage
+  # compresses terribly. Writing zeros over the free blocks typically halves the
+  # size of the resulting .zip.
+  local part="${LOOP}p2"
+  echo "==> Zeroing free space on the rootfs (${part})"
+  e2fsck -f -y "$part"
+  if command -v zerofree >/dev/null; then
+    zerofree -v "$part"
+  else
+    echo "    'zerofree' not installed (pacman -S zerofree) — using a fill-and-delete pass"
+    local mnt
+    mnt=$(mktemp -d /tmp/ethoscope-zerofree.XXXXXX)
+    mount "$part" "$mnt"
+    # Reason: the fill file is unlinked *before* it is written, so the kernel
+    # releases its blocks the moment the fd closes — including when this script
+    # is killed mid-pass. Deleting it after the write instead meant one
+    # interrupted run shipped an image with a 21 GiB /.zerofill still in it:
+    # a file of zeros compresses to nothing, so the .zip looked normal and the
+    # card arrived 98% full.
+    rm -f "$mnt/.zerofill"   # leftover from a run that predates the fix
+    exec 3>"$mnt/.zerofill"
+    rm -f "$mnt/.zerofill"
+    # dd stops with ENOSPC once the filesystem is full; that is the success case.
+    dd if=/dev/zero bs=4M status=none >&3 || true
+    sync                     # write the zeros out while the inode still exists
+    exec 3>&-                # closing releases every block again
+    sync
+    umount "$mnt"
+    rmdir "$mnt"
+    e2fsck -f -y "$part"
+  fi
+  report_fs "$part"
+}
+
 # --- orchestration ----------------------------------------------------------
 # 1. Mount-required ops first (info, update, rename).
 if (( DO_INFO || DO_UPDATE || DO_RENAME )); then
   attach_loop
   mount_root
-  (( DO_INFO ))   && op_info
-  (( DO_UPDATE )) && op_update
-  (( DO_RENAME )) && op_rename
+  (( DO_INFO ))      && op_info
+  (( DO_UPDATE ))    && op_update
+  (( DO_RENAME ))    && op_rename
   unmount_root
   # Keep loop for fsck/shrink, otherwise drop it.
   (( DO_FSCK || DO_SHRINK )) || detach_loop
@@ -228,9 +282,17 @@ if (( DO_SHRINK )); then
   truncate -s "$SHRINK_IMG_BYTES" "$IMG"
 fi
 
-# 4. Final summary
+# 4. Zero the free space (needs an attached loop and an unmounted partition).
+#    Runs last so it also zeroes whatever --update and --shrink left behind.
+if (( DO_ZEROFREE )); then
+  [[ -n "$LOOP" ]] || attach_loop
+  op_zerofree
+  detach_loop
+fi
+
+# 5. Final summary
 echo "==> Done."
-if (( DO_UPDATE || DO_SHRINK || DO_RENAME )); then
+if (( DO_UPDATE || DO_SHRINK || DO_RENAME || DO_ZEROFREE )); then
   ls -lah "$IMG"
   fdisk -l "$IMG" | head -10
 fi

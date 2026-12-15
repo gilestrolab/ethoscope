@@ -150,7 +150,13 @@ class SQLiteResultWriter(BaseResultWriter):
         rois,
         metadata=None,
         make_dam_like_table=False,
-        take_frame_shots=False,
+        # Reason: the _description above advertises this as default True, and the
+        # node's form sends True when the user leaves it alone. This signature
+        # said False, so the two disagreed and any caller that simply omitted the
+        # option - the API, scripts, device_listener --run - silently recorded no
+        # snapshots at all. The snapshots are the only images of the arena kept
+        # with a run, so losing them costs the record permanently.
+        take_frame_shots=True,
         erase_old_db=True,
         sensor=None,
         *args,
@@ -435,45 +441,35 @@ class SQLiteResultWriter(BaseResultWriter):
                 self._write_async_command(*c_args)
 
         # Handle ROI data inserts with parameterized queries
-        for roi_id, value_list in list(self._insert_dict.items()):
-            if len(value_list) >= self._max_insert_string_len:
-                # Execute batch insert with parameterized query
-                if value_list:  # Only if we have data
-                    placeholders = ", ".join(
-                        ["?" for _ in value_list[0]]
-                    )  # Create ? placeholders
-                    command = f"INSERT INTO ROI_{roi_id} VALUES ({placeholders})"
-
-                    # Execute each row as individual parameterized query
-                    for values in value_list:
-                        self._write_async_command(command, values)
-
-                    # Clear the list after flushing
-                    self._insert_dict[roi_id] = []
+        self._write_buffered_rows(min_rows=self._max_insert_string_len)
         return False
+
+    def _write_buffered_rows(self, min_rows=1):
+        """
+        Queue the buffered rows of every ROI holding at least ``min_rows``.
+
+        Args:
+            min_rows (int): Only ROIs with this many buffered rows are written.
+
+        Returns:
+            None
+        """
+        for roi_id, value_list in list(self._insert_dict.items()):
+            if value_list and len(value_list) >= min_rows:
+                placeholders = ", ".join(["?" for _ in value_list[0]])
+                command = f"INSERT INTO ROI_{roi_id} VALUES ({placeholders})"
+                for values in value_list:
+                    self._write_async_command(command, values)
+                self._insert_dict[roi_id] = []
 
     def close(self):
         """
-        Close the writer and flush any remaining data.
+        Write every buffered row, however few. Called by ``__exit__``.
 
-        Ensures all accumulated data is written before shutdown.
+        During the run rows are only written in full batches (see ``flush``);
+        without this the last partial batch of each ROI would be lost at stop.
         """
-        # Final flush of any remaining data
-        for roi_id, value_list in list(self._insert_dict.items()):
-            if value_list:  # Only if we have data
-                placeholders = ", ".join(
-                    ["?" for _ in value_list[0]]
-                )  # Create ? placeholders
-                command = f"INSERT INTO ROI_{roi_id} VALUES ({placeholders})"
-
-                # Execute each row as individual parameterized query
-                for values in value_list:
-                    self._write_async_command(command, values)
-
-                # Clear the list after flushing
-                self._insert_dict[roi_id] = []
-
-        # Call parent close method
+        self._write_buffered_rows()
         super().close()
 
     def _create_all_tables(self):
@@ -490,6 +486,32 @@ class SQLiteResultWriter(BaseResultWriter):
 
         Note: SENSORS table is not created as SQLite doesn't support sensors yet
         """
+        # Outside the erase_old_db branch on purpose: a resumed or appended run
+        # keeps its existing database, and every diagnostics sample would then
+        # fail against a missing table - one warning a minute and no data, in
+        # precisely the runs someone had to restart. The statement is
+        # CREATE TABLE IF NOT EXISTS, so it is safe on an existing database.
+        logging.info("Creating acquisition diagnostics table 'DIAGNOSTICS'")
+        self._create_table(
+            self.DIAGNOSTICS_TABLE_NAME, self.DIAGNOSTICS_FIELDS, engine=None
+        )
+
+        # Same reasoning, and the same reason it is a table of its own rather
+        # than DIAGNOSTICS columns: on a resumed run this appears cleanly,
+        # where altering an existing table would not.
+        logging.info("Creating light transitions table 'LIGHT_EVENTS'")
+        self._create_table(
+            self.LIGHT_EVENTS_TABLE_NAME, self.LIGHT_EVENTS_FIELDS, engine=None
+        )
+        logging.info("Creating camera dropouts table 'CAMERA_EVENTS'")
+        self._create_table(
+            self.CAMERA_EVENTS_TABLE_NAME, self.CAMERA_EVENTS_FIELDS, engine=None
+        )
+        logging.info("Creating exposure and gain table 'CAMERA_EXPOSURE'")
+        self._create_table(
+            self.CAMERA_EXPOSURE_TABLE_NAME, self.CAMERA_EXPOSURE_FIELDS, engine=None
+        )
+
         if self._erase_old_db:
             logging.info("Creating master table 'ROI_MAP'")
             self._create_table(

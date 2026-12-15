@@ -1,5 +1,9 @@
 """
 A general test to try to find out if anything is wrong with the API.
+
+It tracks with the ethoscope's default tracker (DeepTubeTracker), the one every run
+uses; background subtraction is covered by test_deep_tube_video and
+test_camera_gap_video, which run both trackers.
 """
 
 import os
@@ -7,9 +11,9 @@ import random
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
-from _constants import DRAW_FRAMES, VIDEO
-
+from ethoscope.control.tracking import ControlThread
 from ethoscope.core.monitor import Monitor
 from ethoscope.drawers.drawers import DefaultDrawer
 from ethoscope.hardware.input.cameras import MovieVirtualCamera
@@ -20,7 +24,14 @@ from ethoscope.hardware.interfaces.interfaces import (
 from ethoscope.io import SQLiteResultWriter
 from ethoscope.roi_builders.file_based_roi_builder import FileBasedROIBuilder
 from ethoscope.stimulators.stimulators import BaseStimulator, HasInteractedVariable
-from ethoscope.trackers.adaptive_bg_tracker import AdaptiveBGModel
+
+# Defined here, as in the other video tests: importing them from _constants needs the
+# test folder on sys.path, which only pytest provides.
+VIDEO = str(Path(__file__).parents[1] / "static_files/videos/arena_10x2_sortTubes.mp4")
+DRAW_FRAMES = not os.getenv("CI") and os.getenv("DISPLAY") is not None
+
+# What a start request without a tracker gets, i.e. what users run.
+DEFAULT_TRACKER = ControlThread._option_dict["tracker"]["possible_classes"][0]
 
 
 class MockInterface(BaseInterface):
@@ -59,7 +70,8 @@ class TestAPI(unittest.TestCase):
         stimulators = [MockStimulator(hc) for _ in rois]
 
         cam.restart()
-        mon = Monitor(cam, AdaptiveBGModel, rois, stimulators)
+        self.assertIs(DEFAULT_TRACKER.check_setup(cam.resolution, rois), None)
+        mon = Monitor(cam, DEFAULT_TRACKER, rois, stimulators)
 
         drawer = DefaultDrawer(draw_frames=DRAW_FRAMES)
         tmp = tempfile.mkstemp(suffix="_ethoscope_test.db")[1]

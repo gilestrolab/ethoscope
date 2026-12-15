@@ -20,9 +20,11 @@ from ethoscope.stimulators.composed_stimulator import ComposedStimulator
 from ethoscope.stimulators.stimulators import HasInteractedVariable
 from ethoscope.stimulators.triggers import (
     TRIGGER_REGISTRY,
+    ActivityTrigger,
     InactivityTrigger,
     MidlineCrossingTrigger,
     PeriodicTrigger,
+    ScheduledTrigger,
     TimeRestrictedInactivityTrigger,
 )
 
@@ -63,18 +65,28 @@ def _make_inactive_tracker(inactive_time_ms=200_000, roi_idx=1):
     )
 
 
-def _make_moving_tracker(roi_idx=1):
-    """Create a tracker showing a moving animal."""
+def _make_moving_tracker(roi_idx=1, t=100):
+    """Create a tracker showing a moving animal at time `t` (ms)."""
     pos1 = {"xy_dist_log10x1000": 3000, "x": 20}  # dist=10^3 = 1000
     pos2 = {"xy_dist_log10x1000": 3000, "x": 80}
     positions = [[pos1], [pos2]]
-    times = [0, 100]  # 100ms apart
+    times = [t - 100, t]  # 100ms apart
     return _make_mock_tracker(
         positions=positions,
         times=times,
-        last_time_point=100,
+        last_time_point=t,
         roi_idx=roi_idx,
     )
+
+
+def _drive_stimulator(stim, duration_s, fps=5, roi_idx=1):
+    """Run `stim` over duration_s of wall clock with a continuously active animal."""
+    step = int(round(1000 / fps))
+    out = []
+    for t in range(0, int(duration_s * 1000) + 1, step):
+        stim.bind_tracker(_make_moving_tracker(roi_idx=roi_idx, t=t))
+        out.append(stim._decide())
+    return out
 
 
 # --- Trigger Tests ---
@@ -278,7 +290,7 @@ class TestChannelMaps:
     def test_valve_map(self):
         m = get_channel_map("valve")
         assert m[1] == 0
-        assert m[11] == 10  # mAGO valve numbering
+        assert m[12] == 10  # valves serve the motors' ROIs
         assert len(m) == 10
 
     def test_unknown_type_raises(self):
@@ -293,6 +305,7 @@ class TestRegistries:
     def test_trigger_registry(self):
         assert set(TRIGGER_REGISTRY.keys()) == {
             "inactivity",
+            "activity",
             "midline_crossing",
             "periodic",
             "time_restricted",
@@ -330,6 +343,90 @@ class TestComposedStimulator:
         assert int(interact) == 1
         assert result["channel"] == 1  # ROI 1 -> motor channel 1
         assert result["duration"] == 1000
+
+    def test_activity_motor_pulse(self):
+        """Activity trigger + motor pulse: fires on a sustained movement bout."""
+        hw = MagicMock()
+        stim = ComposedStimulator(
+            hardware_connection=hw,
+            trigger_type="activity",
+            action_type="motor_pulse",
+            min_active_time=30,
+            stimulus_probability=1.0,
+            pulse_duration=1000,
+        )
+        assert isinstance(stim._trigger, ActivityTrigger)
+
+        fired = [r for i, r in _drive_stimulator(stim, duration_s=40) if int(i) == 1]
+        assert fired, "an animal active throughout the window should be stimulated"
+        assert fired[0]["channel"] == 1  # ROI 1 -> motor channel 1
+        assert fired[0]["duration"] == 1000
+
+    def test_activity_does_not_fire_when_still(self):
+        """The mirror holds: a stationary animal never trips the activity trigger."""
+        hw = MagicMock()
+        stim = ComposedStimulator(
+            hardware_connection=hw,
+            trigger_type="activity",
+            action_type="motor_pulse",
+            min_active_time=30,
+            stimulus_probability=1.0,
+        )
+
+        for t in range(200, 60_000, 200):
+            tracker = _make_inactive_tracker(inactive_time_ms=t, roi_idx=1)
+            stim.bind_tracker(tracker)
+            interact, result = stim._decide()
+            assert int(interact) == 0
+            assert result == {}
+
+    def test_min_active_time_reaches_the_trigger(self):
+        """Guards the plumbing: the user's value must not be silently dropped."""
+        stim = ComposedStimulator(
+            hardware_connection=MagicMock(),
+            trigger_type="activity",
+            min_active_time=60,
+        )
+        assert stim._trigger._window_ms == 60000
+
+    def test_activity_threshold_reaches_the_trigger(self):
+        """The knob that actually sets the stimulation rate must be plumbed too."""
+        stim = ComposedStimulator(
+            hardware_connection=MagicMock(),
+            trigger_type="activity",
+            activity_threshold=0.6,
+        )
+        assert stim._trigger._threshold == 0.6
+
+    def test_time_restricted_wraps_any_trigger(self):
+        """time_restricted is a modifier: it gates the selected trigger."""
+        stim = ComposedStimulator(
+            hardware_connection=MagicMock(),
+            trigger_type="activity",
+            time_restricted=True,
+            daily_duration_hours=8,
+            interval_hours=24,
+            daily_start_time="09:00:00",
+        )
+        assert isinstance(stim._trigger, ScheduledTrigger)
+        assert isinstance(stim._trigger._trigger, ActivityTrigger)
+
+    def test_not_time_restricted_by_default(self):
+        stim = ComposedStimulator(
+            hardware_connection=MagicMock(),
+            trigger_type="activity",
+        )
+        assert not isinstance(stim._trigger, ScheduledTrigger)
+
+    def test_legacy_time_restricted_trigger_is_not_double_wrapped(self):
+        """The deprecated trigger_type already schedules itself."""
+        stim = ComposedStimulator(
+            hardware_connection=MagicMock(),
+            trigger_type="time_restricted",
+            time_restricted=True,
+        )
+        assert isinstance(stim._trigger, TimeRestrictedInactivityTrigger)
+        assert isinstance(stim._trigger._trigger, InactivityTrigger)
 
     def test_inactivity_led_pulse_train(self):
         """Inactivity trigger + LED pulse train action."""
@@ -418,15 +515,15 @@ class TestComposedStimulator:
             pulse_duration=300,
         )
 
-        # ROI 11 exists in valve map but not in motor/led maps
+        # ROI 12 is motor channel 11 but valve channel 10
         tracker = _make_mock_tracker(
-            positions=[], times=[], last_time_point=31_000, roi_idx=11
+            positions=[], times=[], last_time_point=31_000, roi_idx=12
         )
         stim.bind_tracker(tracker)
 
         interact, result = stim._decide()
         assert int(interact) == 1
-        assert result["channel"] == 10  # ROI 11 -> valve channel 10
+        assert result["channel"] == 10  # ROI 12 -> valve channel 10
         assert result["duration"] == 300
 
     def test_invalid_trigger_type_raises(self):
@@ -460,6 +557,37 @@ class TestComposedStimulator:
                 for opt in arg["options"]:
                     assert "value" in opt
                     assert "label" in opt
+
+    def test_description_exposes_activity_trigger(self):
+        """The _description IS the UI contract served at /user_options/<id>.
+
+        An argument missing "activity" from its depends_on never renders, is
+        never sent, and the trigger then silently runs on the default instead.
+        """
+        args = {a["name"]: a for a in ComposedStimulator._description["arguments"]}
+
+        trigger_values = [o["value"] for o in args["trigger_type"]["options"]]
+        assert "activity" in trigger_values
+
+        assert args["min_active_time"]["depends_on"]["trigger_type"] == ["activity"]
+
+        for name in ("velocity_correction_coef", "stimulus_probability"):
+            assert "activity" in args[name]["depends_on"]["trigger_type"], name
+
+    def test_description_exposes_time_restriction_as_a_modifier(self):
+        """Time restriction is a checkbox, not a trigger_type."""
+        args = {a["name"]: a for a in ComposedStimulator._description["arguments"]}
+
+        assert args["time_restricted"]["type"] == "boolean"
+        assert args["time_restricted"]["default"] is False
+        assert "depends_on" not in args["time_restricted"]  # always offered
+
+        # The daily-schedule fields now hang off the checkbox, not the dropdown.
+        for name in ("daily_duration_hours", "interval_hours", "daily_start_time"):
+            assert args[name]["depends_on"] == {"time_restricted": [True]}, name
+
+        trigger_values = [o["value"] for o in args["trigger_type"]["options"]]
+        assert "time_restricted" not in trigger_values
 
     def test_midline_crossing_with_motor(self):
         """Midline crossing trigger + motor pulse."""

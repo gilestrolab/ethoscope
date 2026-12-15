@@ -44,12 +44,13 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Image Processing",
     "Topic :: Multimedia :: Video :: Capture",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
 
-requires-python = ">=3.9"
+# 3.11+: the code uses PEP 604 unions (X | None) and zip(..., strict=), both
+# 3.10+, and ruff/black already target py311. Raspbian Bullseye (3.9) is out.
+requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.21.0",
     "scipy>=1.7.0",
@@ -58,11 +59,19 @@ dependencies = [
     "cherrypy>=18.10.0",
     "pyserial>=3.5",
     "bottle>=0.13.4",
-    "opencv-python>=4.8.0",
+    # Cap at <5: the code branches on CV_VERSION (core/roi.py, target_roi_builder,
+    # img_roi_builder, the trackers) and has no OpenCV 5 path. opencv-python 5.0
+    # was published in July 2026 and breaks the drawers and ROI builders.
+    "opencv-python>=4.8.0,<5.0",
     "zeroconf>=0.147.0",
     "netifaces>=0.11.0",
     "requests>=2.32.4",
     "picamera2",
+    # Light daemon's preferred PWM backend (DMA software PWM or hardware PWM
+    # depending on the pin). The daemon falls back to `pinctrl` shell-outs at
+    # runtime if pigpio isn't installed or `pigpiod` isn't running, so this
+    # dep is best-effort even when missing.
+    "pigpio>=1.78",
 ]
 
 [project.urls]
@@ -78,6 +87,7 @@ dev = [
     "pytest>=6.0.0",
     "pytest-cov>=2.10.0",
     "pytest-mock>=3.12.0",
+    "pytest-timeout>=2.1.0",
     "pytest-asyncio>=0.21.0",
     "responses>=0.25.0",
     "fakeredis>=2.0.0",
@@ -104,6 +114,11 @@ ethoscope-light = "ethoscope.hardware.interfaces.light_cli:main"
 where = ["."]
 include = ["ethoscope*"]
 
+[tool.setuptools.package-data]
+# The DeepTubeTracker network and its model card (devices install editable and
+# read them in place; this ships them in wheels too).
+"ethoscope.trackers.deep_tube" = ["models/*.onnx", "models/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["ethoscope/tests"]
 python_files = ["test_*.py"]
@@ -113,6 +128,7 @@ addopts = [
     "--strict-markers",
     "--strict-config",
     "--verbose",
+    "--timeout=120",
     "--cov=ethoscope",
     "--cov-report=term-missing",
     "--cov-report=html",

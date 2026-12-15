@@ -405,16 +405,17 @@ class BaseResultWriter:
         """
         logging.info("Closing result writer...")
         for k, v in list(self._insert_dict.items()):
-            # Check if v is a string (command) or a list (data)
-            if isinstance(v, str):
-                # Original behavior for string commands
+            # String buffers (MySQL) are a ready-made INSERT; list buffers
+            # (SQLite) are written by the subclass's close() below.
+            if isinstance(v, str) and v:
                 self._write_async_command(v)
                 self._insert_dict[k] = ""
-            elif isinstance(v, list):
-                # For list-based data (e.g., SQLiteResultWriter), do nothing here
-                # The subclass should handle flushing lists appropriately
-                pass
         try:
+            # Reason: rows are only written in full batches during the run, so
+            # whatever is still buffered must be drained here - before the stop
+            # timestamp and before the queue is shut down - or every recording
+            # loses its tail.
+            self.close()
             command = "INSERT INTO METADATA VALUES (%s, %s)"
             self._write_async_command(
                 command, ("stop_date_time", str(int(time.time())))
@@ -446,7 +447,12 @@ class BaseResultWriter:
         return self.get_last_timestamp()
 
     def close(self):
-        """Placeholder close method."""
+        """
+        Write any rows still buffered. Called by ``__exit__`` before shutdown.
+
+        The base class buffers ready-made INSERT strings, which ``__exit__``
+        writes itself, so there is nothing to do here.
+        """
         pass
 
     def __getstate__(self):
@@ -870,6 +876,189 @@ class BaseResultWriter:
 
         except Exception as e:
             logging.error(f"Failed to log I/O diagnostics: {e}")
+
+    # Acquisition-quality samples, one row per interval (about one a minute).
+    # Ordered to match DIAGNOSTICS_INSERT_FIELDS below.
+    DIAGNOSTICS_TABLE_NAME = "DIAGNOSTICS"
+    # No autoincrementing id: the spelling differs between SQLite and MySQL, and
+    # `t` already identifies a sample. One definition then serves both backends.
+    DIAGNOSTICS_FIELDS = (
+        "t INTEGER, "
+        "fps REAL, "
+        "image_noise REAL, "
+        "sharpness REAL, "
+        "jitter REAL, "
+        "n_rois_sampled INTEGER, "
+        "cpu_temp REAL, "
+        "frame_noise REAL"
+    )
+    DIAGNOSTICS_INSERT_FIELDS = (
+        "t",
+        "fps",
+        "image_noise",
+        "sharpness",
+        "jitter",
+        "n_rois_sampled",
+        "cpu_temp",
+        "frame_noise",
+    )
+
+    # Light transitions, written only when the panel level actually changes.
+    #
+    # The light daemon is a separate process that runs whether or not anything
+    # is tracking, so it cannot write here itself; the tracker samples it and
+    # records the changes. Without this the light regime is recoverable only by
+    # inference - reading it off image brightness or the noise floor - which is
+    # both work and a source of error, and impossible to do at all for a run
+    # held in constant light.
+    #
+    # A separate table rather than extra DIAGNOSTICS columns, deliberately: a
+    # restarted run keeps its existing database, tables are created with
+    # CREATE TABLE IF NOT EXISTS, and there is no schema migration. A new table
+    # appears cleanly on such a database, whereas a new column on an existing
+    # table would make every insert fail for the whole run.
+    LIGHT_EVENTS_TABLE_NAME = "LIGHT_EVENTS"
+    # No autoincrementing id, matching DIAGNOSTICS: the spelling differs between
+    # SQLite and MySQL and `t` already identifies an event.
+    LIGHT_EVENTS_FIELDS = "t INTEGER, light_pct REAL, mode TEXT"
+    LIGHT_EVENTS_INSERT_FIELDS = ("t", "light_pct", "mode")
+
+    def write_light_event(self, t, light_pct, mode=None):
+        """
+        Record one change in the light panel's level.
+
+        Edge-triggered, so a 12:12 cycle costs a handful of rows a day against
+        the 1440 a sampled series would. The first observation of a run is
+        always written, so the state at the start is known rather than assumed.
+
+        Never raises: the light log must not be able to interrupt an experiment.
+
+        Args:
+            t (int): Timestamp of the event, in milliseconds.
+            light_pct (float): Panel level, 0-100. This is the true commanded
+                level, so a crepuscular fade appears as intermediate values.
+            mode (str, optional): 'schedule' when the daemon is following its
+                schedule, 'forced' when overridden from the UI or CLI. Worth
+                recording because a light forced mid-run explains a phase
+                anomaly that would otherwise look biological.
+        """
+        try:
+            values = (
+                t,
+                float(light_pct) if light_pct is not None else None,
+                str(mode) if mode is not None else None,
+            )
+            self._insert_event(
+                self.LIGHT_EVENTS_TABLE_NAME, self.LIGHT_EVENTS_INSERT_FIELDS, values
+            )
+
+        except Exception as e:
+            logging.warning(f"Could not record a light event: {e}")
+
+    def _insert_event(self, table, fields, values):
+        """Queue one INSERT of ``values`` into ``fields`` of an event table."""
+        placeholder = "?" if self._database_type == "SQLite3" else "%s"
+        placeholders = ", ".join([placeholder] * len(values))
+        command = f"INSERT INTO {table} ({', '.join(fields)}) VALUES ({placeholders})"
+        self._write_async_command(command, values)
+
+    # Camera dropouts during a run, so the gap they leave in the ROI tables is
+    # explained rather than mistaken for missing flies. A table of its own, like
+    # LIGHT_EVENTS, so it appears cleanly on a resumed run.
+    CAMERA_EVENTS_TABLE_NAME = "CAMERA_EVENTS"
+    CAMERA_EVENTS_FIELDS = "t INTEGER, event TEXT, detail TEXT"
+    CAMERA_EVENTS_INSERT_FIELDS = ("t", "event", "detail")
+
+    # The exposure and gain auto-exposure ran at, once a minute alongside
+    # DIAGNOSTICS. A table of its own for the same reason as LIGHT_EVENTS: it
+    # appears cleanly on a resumed run, where new DIAGNOSTICS columns would not.
+    CAMERA_EXPOSURE_TABLE_NAME = "CAMERA_EXPOSURE"
+    CAMERA_EXPOSURE_FIELDS = (
+        "t INTEGER, exposure_us INTEGER, analogue_gain REAL, digital_gain REAL"
+    )
+    CAMERA_EXPOSURE_INSERT_FIELDS = (
+        "t",
+        "exposure_us",
+        "analogue_gain",
+        "digital_gain",
+    )
+
+    def write_camera_event(self, t, event, detail=None):
+        """
+        Record a camera dropout, a recovery from one, or the camera giving up.
+
+        Never raises: the event log must not be able to interrupt an experiment.
+
+        Args:
+            t (int): Run time of the event, in milliseconds (the ROI tables' clock).
+            event (str): 'dropout' (last frame before the gap), 'recovered' (first
+                frame after it) or 'gave_up'.
+            detail (str, optional): Free text, e.g. the power state.
+        """
+        try:
+            values = (int(t), str(event), str(detail) if detail is not None else None)
+            self._insert_event(
+                self.CAMERA_EVENTS_TABLE_NAME, self.CAMERA_EVENTS_INSERT_FIELDS, values
+            )
+        except Exception as e:
+            logging.warning(f"Could not record a camera event: {e}")
+
+    def write_diagnostics(self, t, sample, fps=None):
+        """
+        Record one acquisition-quality sample.
+
+        Roughly 1440 rows a day against millions of tracking rows, which buys
+        the ability to ask afterwards whether a run's data is trustworthy:
+        whether the image got noisier, whether focus drifted, and whether the
+        movement signal's noise floor moved with them (issue #222).
+
+        Never raises: diagnostics must not be able to interrupt an experiment.
+
+        Args:
+            t (int): Timestamp of the sample, in milliseconds.
+            sample (dict): Diagnostics as produced by the monitor.
+            fps (float): Achieved frame rate at the time of the sample.
+        """
+        if not sample:
+            return
+
+        try:
+            values = (
+                t,
+                float(fps) if fps is not None else None,
+                sample.get("image_noise"),
+                sample.get("sharpness"),
+                sample.get("jitter"),
+                sample.get("n_rois_sampled"),
+                sample.get("cpu_temp"),
+                sample.get("frame_noise"),
+            )
+
+            placeholder = "?" if self._database_type == "SQLite3" else "%s"
+            placeholders = ", ".join([placeholder] * len(values))
+            command = (
+                f"INSERT INTO {self.DIAGNOSTICS_TABLE_NAME} "
+                f"({', '.join(self.DIAGNOSTICS_INSERT_FIELDS)}) "
+                f"VALUES ({placeholders})"
+            )
+            self._write_async_command(command, values)
+
+            if sample.get("exposure_us") is not None:
+                gain = sample.get("analogue_gain")
+                digital = sample.get("digital_gain")
+                self._insert_event(
+                    self.CAMERA_EXPOSURE_TABLE_NAME,
+                    self.CAMERA_EXPOSURE_INSERT_FIELDS,
+                    (
+                        t,
+                        int(sample["exposure_us"]),
+                        float(gain) if gain is not None else None,
+                        float(digital) if digital is not None else None,
+                    ),
+                )
+
+        except Exception as e:
+            logging.warning(f"Could not record a diagnostics sample: {e}")
 
     def _create_table(self, name, fields, engine="InnoDB"):
         """

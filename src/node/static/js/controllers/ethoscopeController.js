@@ -7,7 +7,7 @@
      * Ethoscope Controller - Controls individual ethoscope device interface
      * Manages tracking, recording, machine settings, and real-time updates
      */
-    app.controller('ethoscopeController', function($scope, $http, $routeParams, $interval, ethoscopeBackupService, ethoscopeFormService) {
+    app.controller('ethoscopeController', function($scope, $http, $routeParams, $interval, ethoscopeBackupService, ethoscopeFormService, ethoscopeStorageService) {
 
         // ===========================
         // INITIALIZATION & VARIABLES
@@ -499,6 +499,27 @@
         };
 
         /**
+         * Whether a required argument has been left empty after being touched.
+         *
+         * The shared option-argument partial is used by two forms with different
+         * names, and an ng-include child scope cannot index the scope by a value,
+         * so it passes the form's name here instead.
+         *
+         * @param {string} formName - Name of the enclosing form
+         * @param {string} argName - Name of the argument's field
+         * @returns {boolean} True when the field should show its "required" message
+         */
+        $scope.argIsMissing = function(formName, argName) {
+            var form = $scope[formName];
+            var field = form && form[argName];
+            return !!(field && field.$invalid && field.$touched);
+        };
+
+        $scope.isSectionStart = function(arg, index, args, currentArgValues) {
+            return ethoscopeFormService.isSectionStart(arg, index, args, currentArgValues);
+        };
+
+        /**
          * Filter action_type options based on detected module capabilities.
          * Falls back to showing all options if module info is unavailable.
          */
@@ -734,7 +755,9 @@
             if (dbInfo.file_exists === true) {
                 return 'Backed Up';
             } else if (dbInfo.file_exists === false) {
-                return 'Missing';
+                // The database is no longer on the ethoscope (deleted to free space);
+                // the node's backup copy is what the rest of the page reports on.
+                return 'Not on device';
             } else if (dbInfo.db_status === 'tracking') {
                 return 'In Progress';
             } else {
@@ -815,7 +838,11 @@
          * Manage loading spinner display
          */
         function manageSpinner(action) {
-            if (action === 'start' && starting_tracking) {
+            // Reason: one spinner at a time. start_tracking and start_recording
+            // call this again when the low-space check re-enters them; the second
+            // spinner replaced spStart, so the first was never stopped and kept
+            // turning until the page was reloaded.
+            if (action === 'start' && starting_tracking && !spStart) {
                 spStart = new Spinner(opts).spin();
                 starting_tracking.appendChild(spStart.el);
             } else if (action === 'stop' && spStart) {
@@ -825,15 +852,84 @@
         }
 
         /**
-         * Get sensor IP address by location
+         * Show one modal only once another has finished closing.
+         *
+         * Bootstrap 4 releases .modal-open, its scrollbar padding and its backdrop
+         * on the closing modal's transitionend. A modal shown before that point
+         * loses all three, which leaves the page dimmed and unclickable after it is
+         * dismissed, so the second modal waits for 'hidden', never 'hide'.
+         */
+        function chainModal(fromSelector, toSelector) {
+            var $from = $(fromSelector);
+            var $to = $(toSelector);
+
+            if (!$from.length || !$from.is(':visible')) {
+                $to.modal('show');
+                return;
+            }
+            // .one, not .on: otherwise every later dismissal reopens $to.
+            $from.one('hidden.bs.modal', function() {
+                $to.modal('show');
+            });
+            $from.modal('hide');
+        }
+
+        /**
+         * Ask the node whether the device has room, and either proceed or warn.
+         *
+         * The check is advisory: if the node cannot tell us — old firmware, an
+         * unreachable device, a timeout — proceed() runs anyway. Nobody should lose
+         * the start of an experiment to a disk query.
+         *
+         * @param {string} action 'tracking' or 'video'
+         * @param {Function} proceed Called to actually start the run.
+         */
+        function guardLowSpace(action, proceed) {
+            ethoscopeStorageService.preflight(device_id, action)
+                .then(function(assessment) {
+                    if (!assessment || !assessment.warn) {
+                        proceed();
+                        return;
+                    }
+                    // Reason: the icon's percentage is set once when the device's
+                    // control thread starts and never refreshed, so it can show
+                    // green while this says 93%. We have just read the disk for
+                    // real; correct the icon rather than contradict it.
+                    if (assessment.used_percent !== null &&
+                        assessment.used_percent !== undefined) {
+                        $scope.device.used_space = assessment.used_percent;
+                    }
+                    manageSpinner('stop');
+                    $scope.lowSpace.assessment = assessment;
+                    $scope.lowSpace.proceed = proceed;
+                    chainModal(action === 'video' ? '#recordModal' : '#startModal',
+                               '#lowSpaceModal');
+                });
+        }
+
+        /**
+         * Get sensor IP address by location (an incubator name).
+         *
+         * A virtual "shoe box" has no sensor of its own — the temperature and
+         * humidity it experiences are those of the incubator it sits inside,
+         * so fall back to the parent's sensor. Parents are always physical
+         * incubators, so this recurses at most once.
          */
         $scope.get_ip_of_sensor = function(location) {
             if (!location || !$scope.node.sensors) return null;
 
-            location = location.replace(/\s+/g, '_');
+            var normalised = String(location).replace(/\s+/g, '_');
             for (var sensor in $scope.node.sensors) {
-                if ($scope.node.sensors[sensor].location === location) {
+                if ($scope.node.sensors[sensor].location === normalised) {
                     return $scope.node.sensors[sensor].ip;
+                }
+            }
+
+            var incubator = $scope.node.incubators ? $scope.node.incubators[location] : null;
+            if (incubator && incubator.type === 'virtual') {
+                var parent = (incubator.parent || '').trim();
+                if (parent && parent.toLowerCase() !== 'room' && parent !== location) {
+                    return $scope.get_ip_of_sensor(parent);
                 }
             }
             return null;
@@ -874,6 +970,31 @@
         };
 
         /**
+         * Time left until a scheduled stop, as a readable string.
+         *
+         * The mirror of elapsedtime: that one counts up from a start, this counts
+         * down to a stop. Returns null when nothing is scheduled, so the template
+         * can leave the whole line out rather than print a zero.
+         */
+        $scope.ethoscope.remainingtime = function(t) {
+            if (!t) return null;
+
+            var remaining = Math.floor(t - Date.now() / 1000);
+            if (remaining <= 0) return "any moment now";
+
+            var days = Math.floor(remaining / 86400);
+            var hours = Math.floor((remaining - (days * 86400)) / 3600);
+            var minutes = Math.floor((remaining - (days * 86400) - (hours * 3600)) / 60);
+
+            var result = "";
+            if (days > 0) result += days + " days, ";
+            if (hours > 0 || days > 0) result += hours + "h, ";
+            result += minutes + "min";
+
+            return result;
+        };
+
+        /**
          * Create readable URL from full path
          */
         $scope.ethoscope.readable_url = function(url) {
@@ -887,6 +1008,75 @@
          */
         $scope.ethoscope.start_date_time = function(unix_timestamp) {
             return new Date(unix_timestamp * 1000).toUTCString();
+        };
+
+        /*
+         * Classify a frame_noise reading. The number itself stays on screen -
+         * this only says which state it falls in, so the reading can be coloured
+         * and, when it leaves the healthy range, named.
+         *
+         * frame_noise is a single-frame noise estimate in grey levels, and it is
+         * what sleep scoring is sensitive to: movement is scored as a maximum
+         * velocity per 10 s bin, so one noisy frame is enough to mark a sleeping
+         * animal awake (#222).
+         *
+         * Thresholds come from measured fleet values at the default gain, not
+         * from an invented cutoff. Across four days on two machines at
+         * DEFAULT_CAMERA_GAIN, frame_noise held 0.60-0.64 in the light phase and
+         * 0.80-0.83 in the dark, never exceeding 0.83; the maxfps=10 regime that
+         * opened #222 measured 0.99. WARN therefore sits above the worst healthy
+         * reading with margin, and HIGH above the known-bad one.
+         *
+         * The figures are only comparable at a fixed gain, which is why gain is
+         * no longer a UI setting. Note frame_noise is not illumination
+         * independent: it runs about 1.3x higher in the dark phase (0.80-0.82 vs
+         * 0.60-0.64), consistently enough - sd about 0.01 within phase - that a
+         * single cutoff has to clear the dark-phase level or it would fire every
+         * night. That is why WARN is 0.90 and not something closer to the light
+         * phase readings.
+         *
+         * Sharpness and jitter are still displayed but deliberately do not drive
+         * this indicator: neither is calibrated yet (see tasks/unsolved.md), so
+         * scoring them would invent a judgement the measurement cannot support.
+         */
+        var NOISE_WARN = 0.90;
+        var NOISE_HIGH = 1.10;
+
+        $scope.ethoscope.image_quality = function(diagnostics) {
+            if (!diagnostics || diagnostics.frame_noise === null ||
+                diagnostics.frame_noise === undefined) {
+                return null;
+            }
+
+            if (diagnostics.frame_noise > NOISE_HIGH) {
+                return {
+                    level: 'high',
+                    label: 'high',
+                    icon: 'fas fa-exclamation-triangle',
+                    colour: '#a9451f',
+                    advice: 'Sleep will be under-reported. Check camera gain is ' +
+                            'at its default and that nothing is lighting the arena.'
+                };
+            }
+
+            if (diagnostics.frame_noise > NOISE_WARN) {
+                return {
+                    level: 'elevated',
+                    label: 'elevated',
+                    icon: 'fas fa-exclamation-circle',
+                    colour: '#8a5806',
+                    advice: 'Above the normal range for the default gain. ' +
+                            'Worth checking before trusting sleep from this run.'
+                };
+            }
+
+            return {
+                level: 'ok',
+                label: 'normal',
+                icon: 'fas fa-check-circle',
+                colour: '#2c6e4c',
+                advice: 'Noise is within the range measured on healthy machines.'
+            };
         };
 
         /**
@@ -909,23 +1099,29 @@
         // ===========================
 
         /**
-         * Start tracking with selected options
+         * Start tracking with selected options.
+         *
+         * @param {Object} option Tracking options as filled in the form.
+         * @param {boolean} [force] Set when the user has been told the device is low
+         *     on space and chose to start regardless.
          */
-        $scope.ethoscope.start_tracking = function(option) {
+        $scope.ethoscope.start_tracking = function(option, force) {
             $("#startModal").modal('hide');
             manageSpinner('start');
 
-            // Process arguments - extract formatted values from date range pickers
-            for (var opt in option) {
-                for (var arg in option[opt].arguments) {
-                    // Extract formatted field from date range picker objects
-                    if (option[opt].arguments[arg] &&
-                        typeof option[opt].arguments[arg] === 'object' &&
-                        option[opt].arguments[arg].hasOwnProperty('formatted')) {
-                        option[opt].arguments[arg] = option[opt].arguments[arg].formatted;
-                    }
-                }
+            // Check before normaliseArguments below, which mutates `option` in
+            // place: "Start anyway" re-enters this function, and it must re-enter
+            // with the form's own values untouched.
+            if (!force) {
+                guardLowSpace('tracking', function() {
+                    $scope.ethoscope.start_tracking(option, true);
+                });
+                return;
             }
+
+            // Turn widget values into what the device expects. Shared with
+            // start_recording, which used to normalise a different subset.
+            ethoscopeFormService.normaliseArguments(option);
 
             // Add sensor IP and light schedule based on selected incubator name.
             // Clock drift is handled by the auto-correct loop in
@@ -953,26 +1149,26 @@
                             (incubator.light_cycle_anchor !== null && incubator.light_cycle_anchor !== undefined)
                                 ? String(incubator.light_cycle_anchor)
                                 : '';
+                        // Phase-3 fade timing + crepuscular toggle. Off by default
+                        // → ethoscope daylight LED keeps its hard on/off behaviour.
+                        option.experimental_info.arguments.fade_in_seconds =
+                            parseInt(incubator.fade_in_seconds, 10) || 1;
+                        option.experimental_info.arguments.fade_out_seconds =
+                            parseInt(incubator.fade_out_seconds, 10) || 1;
+                        option.experimental_info.arguments.max_light =
+                            (incubator.max_light !== null && incubator.max_light !== undefined)
+                                ? parseInt(incubator.max_light, 10) : 100;
+                        option.experimental_info.arguments.crepuscular =
+                            incubator.crepuscular ? 1 : 0;
                     }
                 }
             }
 
             // Include stimulator sequence in the data sent to backend
             if ($scope.stimulatorSequence && $scope.stimulatorSequence.length > 0) {
-                // Process stimulator sequence date range pickers
-                for (var i = 0; i < $scope.stimulatorSequence.length; i++) {
-                    var stimulator = $scope.stimulatorSequence[i];
-                    if (stimulator.arguments) {
-                        for (var argName in stimulator.arguments) {
-                            // Extract formatted field from date range picker objects
-                            if (stimulator.arguments[argName] &&
-                                typeof stimulator.arguments[argName] === 'object' &&
-                                stimulator.arguments[argName].hasOwnProperty('formatted')) {
-                                stimulator.arguments[argName] = stimulator.arguments[argName].formatted;
-                            }
-                        }
-                    }
-                }
+                // Same normalisation as the option groups above: the stimulators
+                // are configured with the same widgets.
+                ethoscopeFormService.normaliseArguments($scope.stimulatorSequence);
 
                 // If only one stimulator, use it directly without MultiStimulator wrapper
                 if ($scope.stimulatorSequence.length === 1) {
@@ -1034,18 +1230,37 @@
                     }
                 }
             } else {
-                // If no stimulators in sequence, use DefaultStimulator
-                if (!option.interactor || !option.interactor.name) {
-                    option.interactor = {
-                        name: 'DefaultStimulator',
-                        arguments: {}
-                    };
-                }
+                // No stimulators in the sequence means no stimulation, whatever
+                // interactor the payload carries: a pre-seeded class is invisible
+                // to the user (see initializeSelectedOptions) and must not be sent.
+                option.interactor = {
+                    name: 'DefaultStimulator',
+                    arguments: {}
+                };
             }
 
             // Check if we need to handle custom template transfer for FileBasedROIBuilder
             var templateName = null;
             var isCustomTemplate = false;
+
+            // One place to send the start command. The custom-template branch below
+            // called a startTrackingWithData() that is defined nowhere, so choosing a
+            // custom mask uploaded it and then threw a ReferenceError instead of
+            // starting the run; the other two branches each carried their own copy of
+            // this block.
+            function postStart() {
+                console.log('Starting tracking with options:', option);
+
+                $http.post('/device/' + device_id + '/controls/start', option)
+                    .then(function(response) {
+                        $scope.device.status = response.data.status;
+                        refreshDeviceStatus();
+                    })
+                    .catch(function(error) {
+                        console.error('Failed to start tracking:', error);
+                        manageSpinner('stop');
+                    });
+            }
 
             if (option.roi_builder && option.roi_builder.arguments && option.roi_builder.arguments.template_name) {
                 templateName = option.roi_builder.arguments.template_name;
@@ -1063,7 +1278,7 @@
                         } else {
                             console.log("Custom template upload failed, proceeding anyway");
                         }
-                        startTrackingWithData();
+                        postStart();
                     });
                 } else {
                     // For builtin templates, no transfer needed
@@ -1071,33 +1286,11 @@
                         console.log("Builtin template detected: " + templateName + ". No transfer needed.");
                     }
 
-                    console.log('Starting tracking with options:', option);
-
-                    // Send start command to ethoscope
-                    $http.post('/device/' + device_id + '/controls/start', option)
-                        .then(function(response) {
-                            $scope.device.status = response.data.status;
-                            // Refresh device data after starting
-                            refreshDeviceStatus();
-                        })
-                        .catch(function(error) {
-                            console.error('Failed to start tracking:', error);
-                            manageSpinner('stop');
-                        });
+                    postStart();
                 }
             } else {
                 // ROI builder without template_name (e.g., TargetGridROIBuilder)
-                console.log('Starting tracking with options (no template):', option);
-
-                $http.post('/device/' + device_id + '/controls/start', option)
-                    .then(function(response) {
-                        $scope.device.status = response.data.status;
-                        refreshDeviceStatus();
-                    })
-                    .catch(function(error) {
-                        console.error('Failed to start tracking:', error);
-                        manageSpinner('stop');
-                    });
+                postStart();
             }
         };
 
@@ -1260,20 +1453,21 @@
         /**
          * Start video recording with selected options
          */
-        $scope.ethoscope.start_recording = function(option) {
+        $scope.ethoscope.start_recording = function(option, force) {
             $("#recordModal").modal('hide');
             manageSpinner('start');
 
-            // Process datetime arguments - extract timestamp from Date objects
-            for (var opt in option) {
-                for (var arg in option[opt].arguments) {
-                    if (option[opt].arguments[arg] &&
-                        Array.isArray(option[opt].arguments[arg]) &&
-                        option[opt].arguments[arg][0] instanceof Date) {
-                        option[opt].arguments[arg] = option[opt].arguments[arg][1]; // Use timestamp
-                    }
-                }
+            // See start_tracking: warn before anything mutates `option`.
+            if (!force) {
+                guardLowSpace('video', function() {
+                    $scope.ethoscope.start_recording(option, true);
+                });
+                return;
             }
+
+            // Turn widget values into what the device expects. Shared with
+            // start_tracking, which used to normalise a different subset.
+            ethoscopeFormService.normaliseArguments(option);
 
             // Add sensor IP and light schedule based on selected incubator name
             if (option.experimental_info && option.experimental_info.arguments && option.experimental_info.arguments.location) {
@@ -1298,7 +1492,6 @@
             $http.post('/device/' + device_id + '/controls/start_record', option)
                 .then(function(response) {
                     $scope.device.status = response.data.status;
-                    $scope.device.countdown = response.data.autostop;
                     refreshDeviceStatus();
                 })
                 .catch(function(error) {
@@ -1322,27 +1515,155 @@
         };
 
         // ===========================
+        // AUTOMATIC STOP
+        // ===========================
+
+        // Bound to the fields of the automatic-stop modal.
+        $scope.autostop_form = {stop_at: '', error: null};
+
+        /**
+         * Open the automatic-stop modal, seeded with the stop currently scheduled.
+         */
+        $scope.ethoscope.open_autostop = function() {
+            $scope.autostop_form.error = null;
+            $scope.autostop_form.stop_at = $scope.device.autostop_at
+                ? moment.unix($scope.device.autostop_at).format('YYYY-MM-DD HH:mm')
+                : moment().add(1, 'days').format('YYYY-MM-DD HH:mm');
+            $("#autostopModal").modal('show');
+        };
+
+        /**
+         * Reschedule or cancel the automatic stop of the running experiment.
+         *
+         * Always sends an absolute stop_at, so what the user saw on screen is what
+         * the device is asked for. The device also accepts a duration, but that is
+         * counted from when it arrives, which would drift by the round trip.
+         *
+         * @param {number|null} timestamp - Unix seconds to stop at, or null to cancel
+         */
+        $scope.ethoscope.set_autostop = function(timestamp) {
+            var payload = timestamp ? {stop_at: String(timestamp)} : {};
+
+            // The modal is not the only way in any more: the menu on the Stop
+            // button cancels a scheduled stop directly. A failure written only into
+            // the modal would then go unseen, so say it out loud when the modal is
+            // not on screen.
+            var report = function(message) {
+                $scope.autostop_form.error = message;
+                if (!$("#autostopModal").is(':visible')) {
+                    $scope.ethoscope.alert(message);
+                }
+            };
+
+            $http.post('/device/' + device_id + '/controls/set_autostop', payload)
+                .then(function(response) {
+                    // The device reports the refusal in the body rather than as an
+                    // HTTP error, so a rejected stop time lands here, not in catch.
+                    if (response.data && response.data.error) {
+                        report(response.data.error);
+                        return;
+                    }
+                    $("#autostopModal").modal('hide');
+                    refreshDeviceStatus();
+                })
+                .catch(function(error) {
+                    console.error('Failed to change the automatic stop:', error);
+                    report('Could not reach the ethoscope to change its automatic stop.');
+                });
+        };
+
+        /**
+         * Push the scheduled stop back, or schedule one that far from now.
+         *
+         * @param {number} hours - How much further to run
+         */
+        $scope.ethoscope.extend_autostop = function(hours) {
+            var from = $scope.device.autostop_at || Date.now() / 1000;
+            $scope.ethoscope.set_autostop(Math.round(from + hours * 3600));
+        };
+
+        /**
+         * Apply the date and time typed into the modal.
+         */
+        $scope.ethoscope.apply_autostop = function() {
+            // Seconds are accepted but not asked for: nobody schedules the end of a
+            // multi-day experiment to the second.
+            var parsed = moment($scope.autostop_form.stop_at,
+                                ['YYYY-MM-DD HH:mm', 'YYYY-MM-DD HH:mm:ss'], true);
+            if (!parsed.isValid()) {
+                $scope.autostop_form.error =
+                    'Could not read that date. Use YYYY-MM-DD HH:MM.';
+                return;
+            }
+            $scope.ethoscope.set_autostop(parsed.unix());
+        };
+
+        // ===========================
         // DEVICE CONTROL FUNCTIONS
         // ===========================
 
         /**
+         * Does this machine-settings payload need a reboot to take effect?
+         *
+         * Labels the settings dialog's submit button, which is also what tells the
+         * user that pressing it will reboot the device.
+         *
+         * @param {Object} option Machine options as filled in the form.
+         * @returns {boolean} True when a pending argument is marked requires_reboot.
+         */
+        $scope.ethoscope.machine_update_needs_reboot = function(option) {
+            return ethoscopeFormService.requiresReboot(
+                ($scope.user_options || {}).update_machine, option);
+        };
+
+        /**
          * Update machine settings
+         *
+         * @param {Object} option Machine options as filled in the form.
          */
         $scope.ethoscope.update_machine = function(option) {
+            // Asked of the same payload the button was labelled from, so what
+            // happens cannot disagree with what the button said it would do.
+            var needs_reboot = $scope.ethoscope.machine_update_needs_reboot(option);
+
             $("#changeInfo").modal('hide');
             $http.post('/device/' + device_id + '/machineinfo', option)
                 .then(function(response) {
+                    // Reason: the node answers a failure with HTTP 200 and an
+                    // error, which used to leave the dialog closed and nothing said
+                    // (a rename sent to a fresh card's old IP, 2026-10-02).
+                    if (response.data && response.data.error) {
+                        $scope.ethoscope.alert("The settings were not applied: " + response.data.error);
+                        return;
+                    }
                     $scope.machine_info = response.data;
 
                     // Immediately refresh device data to show updated time/settings
                     refreshDeviceStatus();
 
-                    if (response.data.haschanged) {
+                    if (!response.data.haschanged) return;
+
+                    if (response.data.self_reboot) {
+                        // Reason: the device is updating its software and reboots by
+                        // itself when done; a reboot sent now would cut the update
+                        // short.
+                        $scope.ethoscope.alert("Settings applied. The ethoscope is updating its software and will reboot by itself; it will be back in a few minutes.");
+                        return;
+                    }
+
+                    if (needs_reboot) {
+                        // Told before it is asked for: alert() blocks the tab, and
+                        // the reboot request would sit in the queue behind it.
+                        $scope.ethoscope.alert("Settings updated. The ethoscope will now reboot and be back shortly.");
+                        $scope.ethoscope.reboot(true);
+                    } else {
                         $scope.ethoscope.alert("Some settings have changed. Please REBOOT your ethoscope now.");
                     }
                 })
                 .catch(function(error) {
                     console.error('Failed to update machine info:', error);
+                    $scope.ethoscope.alert("The settings were not applied: " +
+                        ((error && (error.statusText || error.status)) || "no answer from the node"));
                 });
         };
 
@@ -1362,13 +1683,17 @@
 
         /**
          * Reboot the ethoscope device
+         *
+         * @param {boolean} [stay] Keep this page open. Options -> Reboot leaves,
+         *   because there is nothing left to look at; the settings dialog reboots
+         *   as the second half of "Update and Reboot" and still has to report back.
          */
-        $scope.ethoscope.reboot = function() {
+        $scope.ethoscope.reboot = function(stay) {
             console.log("Rebooting ethoscope");
             $http.post('/device/' + device_id + '/controls/reboot', {})
                 .then(function(response) {
                     $scope.device = response.data;
-                    window.close();
+                    if (!stay) window.close();
                 })
                 .catch(function(error) {
                     console.error('Failed to reboot:', error);
@@ -1418,129 +1743,79 @@
                 });
         };
 
-        /**
-         * Convert H264 video chunks to MP4 format
-         */
-        $scope.ethoscope.convertvideos = function() {
-            console.log("Converting H264 chunks to MP4");
-            $http.post('/device/' + device_id + '/controls/convertvideos')
-                .then(function(response) {
-                    $scope.device.status = response.data.status;
-                    window.location.reload();
-                })
-                .catch(function(error) {
-                    console.error('Failed to convert videos:', error);
-                });
-        };
-
         // ===========================
         // MAINTENANCE FUNCTIONS
         // ===========================
 
-        // Backup configuration state
-        $scope.backupConfig = {
-            type: 'none',
-            backupDatabases: true,
-            backupVideos: false,
-            loading: false
-        };
-        $scope.backupInProgress = false;
-        $scope.backupComplete = false;
-        $scope.backupError = null;
-        $scope.backupProgress = { message: '', percent: 0 };
-
         /**
-         * Initialize backup modal - detect backup type.
-         * Called when backup modal is opened.
+         * Free up space: list the device's runs and delete the backed-up ones.
+         *
+         * All the logic lives in ethoscopeStorageService; the node decides which runs
+         * are safe to delete, so the checkboxes only mirror what it reports.
          */
-        $scope.ethoscope.backup = function() {
-            // Reset state
-            $scope.backupInProgress = false;
-            $scope.backupComplete = false;
-            $scope.backupError = null;
-            $scope.backupProgress = { message: '', percent: 0 };
-            $scope.backupConfig = {
-                type: 'none',
-                backupDatabases: true,
-                backupVideos: false,
-                loading: true
-            };
+        $scope.storage = {step: 'loading', runs: [], selected: {}};
 
-            // Fetch backup info to detect type
-            $http.get('/device/' + device_id + '/backup')
-                .then(function(response) {
-                    $scope.backupConfig = {
-                        type: response.data.recommended_backup_type || 'none',
-                        backupDatabases: true,
-                        backupVideos: false,
-                        loading: false
-                    };
-                })
-                .catch(function(error) {
-                    console.error('Failed to get backup info:', error);
-                    $scope.backupConfig = {
-                        type: 'none',
-                        backupDatabases: true,
-                        backupVideos: false,
-                        loading: false
-                    };
-                });
+        $scope.ethoscope.loadStorage = function() {
+            ethoscopeStorageService.load(device_id, $scope);
+        };
+
+        $scope.storageToggleAll = function(select) {
+            ethoscopeStorageService.toggleAll($scope, select);
+        };
+
+        $scope.storageSelectedCount = function() {
+            return ethoscopeStorageService.selectedPaths($scope).length;
+        };
+
+        $scope.storageSelectedPruned = function() {
+            return ethoscopeStorageService.selectedPrunedCount($scope);
+        };
+
+        $scope.storageSelectedSize = function() {
+            return ethoscopeStorageService.humanBytes(
+                ethoscopeStorageService.selectedBytes($scope));
+        };
+
+        $scope.storageHuman = function(bytes) {
+            return ethoscopeStorageService.humanBytes(bytes);
+        };
+
+        $scope.storageUsedPercent = function() {
+            return ethoscopeStorageService.usedPercent($scope.storage);
         };
 
         /**
-         * Execute backup with selected options.
-         * Called when Start Backup button is clicked.
+         * Low-space warning shown before a run starts.
+         *
+         * Kept off $scope.storage on purpose: ethoscopeStorageService.load() resets
+         * that object wholesale, so handing over to the Free up space modal would
+         * wipe the pending start.
          */
-        $scope.ethoscope.startBackup = function() {
-            $scope.backupInProgress = true;
-            $scope.backupComplete = false;
-            $scope.backupError = null;
-            $scope.backupProgress = { message: 'Initiating backup...', percent: 10 };
+        $scope.lowSpace = {assessment: null, proceed: null};
 
-            $http.post('/device/' + device_id + '/backup', {
-                backup_databases: $scope.backupConfig.backupDatabases,
-                backup_videos: $scope.backupConfig.backupVideos
-            })
-            .then(function(response) {
-                if (response.data.success) {
-                    $scope.backupComplete = true;
-                    $scope.backupProgress.message = 'Backup completed!';
-                    $scope.backupProgress.percent = 100;
-                } else {
-                    $scope.backupError = response.data.error || 'Backup failed';
-                }
-                $scope.backupInProgress = false;
-            })
-            .catch(function(error) {
-                console.error('Backup error:', error);
-                $scope.backupError = 'Network error during backup';
-                $scope.backupInProgress = false;
+        $scope.ethoscope.lowSpaceStartAnyway = function() {
+            var proceed = $scope.lowSpace.proceed;
+            $scope.lowSpace.proceed = null;
+            $('#lowSpaceModal').modal('hide');
+            if (proceed) { proceed(); }
+        };
+
+        $scope.ethoscope.lowSpaceFreeUp = function() {
+            // Load inside the digest, and touch the DOM only in chainModal's
+            // callback, which runs outside it.
+            ethoscopeStorageService.load(device_id, $scope);
+            $scope.lowSpace.proceed = null;
+            chainModal('#lowSpaceModal', '#freeSpaceModal');
+        };
+
+        $scope.ethoscope.purgeStorage = function() {
+            var purge = ethoscopeStorageService.purge(device_id, $scope);
+            if (!purge) { return; }
+            purge.then(function() {
+                // Reason: the hard-drive icon comes from the device info poll, so ask
+                // for a fresh one rather than leaving the pre-deletion figure on screen.
+                loadDeviceData();
             });
-        };
-
-        /**
-         * Dump SQL database with progress tracking
-         */
-        $scope.ethoscope.SQLdump = function() {
-            function checkDumpStatus() {
-                $http.get('/device/' + device_id + '/dumpSQLdb')
-                    .then(function(response) {
-                        $scope.SQLdumpStatus = response.data.Status;
-                        $scope.SQLdumpStarted = response.data.Started;
-                    })
-                    .catch(function(error) {
-                        console.error('Failed to check SQL dump status:', error);
-                    });
-            }
-
-            // Poll dump status every 2 seconds until finished
-            var timer = setInterval(function() {
-                if ($scope.SQLdumpStatus !== 'Finished') {
-                    checkDumpStatus();
-                } else {
-                    clearInterval(timer);
-                }
-            }, 2000);
         };
 
         /**
@@ -1548,6 +1823,36 @@
          */
         $scope.module_testing = false;
         $scope.module_test_result = null;
+
+        /**
+         * Descriptor for the module test button, or null if there is nothing to test.
+         *
+         * Firmware > 1.0 nests the descriptor under interface.test_button, v1.0 puts
+         * it at the top level, and sketches predating the descriptor advertise
+         * neither - the device tries both shapes and fails gracefully either way
+         * (interfaces.py getModuleCapabilities). Gating the button on the modern
+         * shape alone therefore hid the test from everyone else, which is issue #223.
+         */
+        // Reason: a single shared object, not a fresh literal per call. The
+        // template watches getModuleTestButton() through ng-if, and returning a
+        // new object each digest never compares equal to the previous one,
+        // which trips $rootScope:infdig and kills the page.
+        var GENERIC_MODULE_TEST = {
+            title: 'Test module',
+            description: 'Run the module test sequence to check the wiring, motors and tube coupling.'
+        };
+
+        $scope.getModuleTestButton = function() {
+            var info = $scope.module_info || {};
+            var descriptor = (info.interface && info.interface.test_button) || info.test_button;
+            if (descriptor) {
+                return descriptor;
+            }
+            if ($scope.machine_info && $scope.machine_info.Module && $scope.machine_info.Module.Connected) {
+                return GENERIC_MODULE_TEST;
+            }
+            return null;
+        };
 
         $scope.ethoscope.testModule = function() {
             console.log("Testing attached hardware module");
@@ -1557,7 +1862,11 @@
             $http.post('/device/' + device_id + '/controls/test_module')
                 .then(function(response) {
                     $scope.module_testing = false;
-                    $scope.module_test_result = 'success';
+                    // Trust the device's own verdict; older devices that do not
+                    // report one are treated as success, as before.
+                    var outcome = response.data.module_test;
+                    $scope.module_test_result =
+                        (outcome === undefined || outcome === 'Success') ? 'success' : 'failed';
                     $scope.device.status = response.data.status;
                 })
                 .catch(function(error) {
@@ -2038,6 +2347,15 @@
         /**
          * Get a human-readable stimulator name from the class name
          */
+        /** How the tracking page names the tracker a run uses. */
+        var TRACKER_LABELS = {
+            DeepTubeTracker: 'DeepTube',
+            AdaptiveBGModel: 'background subtraction'
+        };
+        $scope.trackerLabel = function(className) {
+            return TRACKER_LABELS[className] || className;
+        };
+
         $scope.getReadableStimulatorName = function(className) {
             if (!className) return 'None';
 

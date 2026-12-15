@@ -1,11 +1,13 @@
+import concurrent.futures
 import gc
 import importlib.util
+import json
 import logging
 import os
 import queue
+import tempfile
 import threading
 import time
-import traceback
 
 import cv2
 import numpy as np
@@ -57,6 +59,15 @@ else:
     logging.warning(
         "No camera library available (neither picamera2 nor picamera found). Camera functionality will be disabled."
     )
+
+# The AGC exposure-mode enum, used to reach libcamera's "long" shutter table.
+# Imported separately from picamera2 because it lives in libcamera, and named
+# apart from the local `controls` dicts built below. None off a Pi, where the
+# control is simply omitted.
+try:
+    from libcamera import controls as libcamera_controls
+except ImportError:
+    libcamera_controls = None
 
 
 class BaseCamera:
@@ -310,17 +321,13 @@ class V4L2Camera(BaseCamera):
             self.capture.set(CAP_PROP_FRAME_WIDTH, w)
             self.capture.set(CAP_PROP_FRAME_HEIGHT, h)
 
-        # Get target FPS from system setting if not specified
+        # The maxfps_setting is a *tracking* speed limit, used to cap CPU load
+        # during real-time analysis. It must NOT throttle video acquisition.
+        # Reason: tracking instantiates the camera without an explicit target_fps,
+        # so it falls back to (and is bounded by) maxfps_setting. The video
+        # recorder always passes an explicit fps, which we honour as-is.
         if target_fps is None:
             target_fps = pi.get_maxfps_setting()
-
-        # Apply max FPS constraint
-        max_fps = pi.get_maxfps_setting()
-        if target_fps > max_fps:
-            logging.warning(
-                f"Requested FPS {target_fps} exceeds maximum {max_fps}, using {max_fps}"
-            )
-            target_fps = max_fps
 
         if not isinstance(target_fps, int):
             raise EthoscopeException("FPS must be an integer number")
@@ -430,6 +437,7 @@ class PiFrameGrabber(threading.Thread):
         video_prefix=None,
         record_video=False,
         quality=20,
+        exposure_decoupled=False,
         *args,
         **kwargs,
     ):
@@ -445,6 +453,12 @@ class PiFrameGrabber(threading.Thread):
         :type queue: :class:`~threading.JoinableQueue`
         :param stop_queue: a queue that can stop the async acquisition
         :type stop_queue: :class:`~threading.JoinableQueue`
+        :param exposure_decoupled: when True (tracking), the sensor exposure ceiling is\
+            decoupled from ``target_fps``: exposure may integrate up to\
+            ``_MAX_EXPOSURE_US`` and the tracking throughput is capped in software\
+            instead of by lowering the sensor frame rate. When False (video), the\
+            exact ``target_fps`` is pinned as the sensor frame rate. See issue #222.
+        :type exposure_decoupled: bool
         :param args: additional arguments
         :param kwargs: additional keyword arguments
         """
@@ -454,6 +468,7 @@ class PiFrameGrabber(threading.Thread):
         self._stop_queue = stop_queue
         self._target_fps = target_fps
         self._target_resolution = target_resolution
+        self._exposure_decoupled = exposure_decoupled
 
         # This stuff should not be here in principle but the video recording
         # must be done from the camera class or else it will be to slow
@@ -471,7 +486,7 @@ class PiFrameGrabber(threading.Thread):
 
         super().__init__()
 
-    def _save_camera_info(self, camera_info, save_path="/etc/picamera-version"):
+    def _save_camera_info(self, camera_info, save_path=pi.PICAMERA_VERSION_FILE):
         """
         PINoIR v1 with picamera
         {'IFD0.Model': 'RP_ov5647', 'IFD0.Make': 'RaspberryPi'}
@@ -491,8 +506,24 @@ class PiFrameGrabber(threading.Thread):
             camera_info["IFD0.Model"] = camera_info["Model"]
 
         logging.info(f"Detected camera {camera_info}")
-        with open(save_path, "w") as outfile:
-            print(camera_info, file=outfile)
+
+        # Reason: this is a cache of what was detected, not part of acquiring
+        # frames, so it must never be able to stop the camera. It used to write
+        # unguarded from inside the grabber's try block, so an unwritable path -
+        # running unprivileged, a read-only filesystem, a full disk - raised
+        # PermissionError, which the handler below matched on "camera" (the path
+        # contains "picamera-version") and reported as "Camera hardware not
+        # available ... Check the camera ribbon cable and sensor." A failed
+        # cache write should not send anyone looking at a ribbon cable.
+        try:
+            pi.ensure_dir_exists(save_path)
+            with open(save_path, "w") as outfile:
+                print(camera_info, file=outfile)
+        except OSError as e:
+            logging.warning(
+                f"Could not cache the detected camera to {save_path}: {e}. "
+                "Acquisition is unaffected; only the cached camera model is stale."
+            )
 
     def _get_video_chunk_filename(self, fps=None, ext="h264", current=False):
         if current:
@@ -650,10 +681,56 @@ class PiFrameGrabber(threading.Thread):
             logging.warning("Camera Frame grabber stopped acquisition cleanly.")
 
 
+class CameraStalled(Exception):
+    """The camera stopped delivering frames, or could not be reopened after that."""
+
+
 class PiFrameGrabber2(PiFrameGrabber):
     """
     Same as PiFrameGrabber but uses picamera2
     """
+
+    # Camera dropouts (tracking only, see _run_sessions). On a weak power supply
+    # libcamera's frontend times out and capture_array() then waits forever.
+    FRAME_TIMEOUT_S = 10  # no frame for this long (exposure <= 200 ms) = stalled
+    WARMUP_S = 2.0  # frames dropped after a reopen while auto-exposure settles
+    REOPEN_BACKOFF_S = (2, 5, 10, 20, 30, 60)  # waits before successive reopens
+    MAX_REOPEN_ATTEMPTS = 10  # consecutive reopens without a frame (~7 min)
+
+    # Upper bound on the auto-exposure integration time when the exposure ceiling
+    # is decoupled from the tracking frame rate (issue #222). 200 ms == 1/5 s,
+    # anchored to the empirically clean 5 FPS acquisition: it lets libcamera
+    # integrate long enough in dim light to average out sensor noise (which would
+    # otherwise jitter the tracked blob and inflate the movement signal), while
+    # staying short enough to avoid motion blur on a walking fly.
+    _MAX_EXPOSURE_US = 200000
+
+    # Lower bound on the frame duration => the sensor may run up to ~30 FPS in
+    # bright light. Frames in excess of the tracking cap are dropped in software.
+    _MIN_FRAME_DURATION_US = 33333
+
+    # Tracking orders auto-exposure exposure-first: lengthen the exposure up to
+    # the frame period first, raise gain only after that, and lower gain first
+    # when the light rises. Gain is adaptive and only comes in when needed.
+    # Reason: with the gain pinned (the policy from the move to picamera2 until
+    # 2026-10), auto-exposure could only shorten the exposure to hold brightness,
+    # and the shorter the exposure the noisier the frame. Measured on
+    # ETHOSCOPE_380 (imx219, IR backlight only, the dark phase), median temporal
+    # noise and SNR of a still scene:
+    #
+    #   gain pinned at 5.0              52 ms   noise 1.57   SNR  68
+    #   gain pinned at 3.0 (default)    85 ms   noise 1.28   SNR  82
+    #   exposure first, 120 ms ceiling 120 ms   gain 2.1     SNR  93
+    #   exposure first, 200 ms ceiling 200 ms   gain 1.24    SNR 114
+    #
+    # Gain was pinned so AdaptiveBGModel's background would not see it jump;
+    # exposure-first keeps it at 1.0 until the exposure is at its ceiling, and
+    # libcamera moves it as smoothly as the exposure. On ETHOSCOPE_354 (ov5647,
+    # whose default gain already reached the 120 ms ceiling at night) the same
+    # change took SNR from 84-88 to 104 (200 ms at gain 1.75). The table replaces
+    # the "long" exposure mode in a derived copy of the tuning file
+    # (_exposure_first_tuning), which only tracking loads.
+    _EXPOSURE_FIRST_MODE = "long"
 
     def __init__(self, *args, **kwargs):
         """
@@ -661,7 +738,342 @@ class PiFrameGrabber2(PiFrameGrabber):
         """
         # Get gain from system setting
         self._gain = pi.get_gain_setting()
+        # Set in run(), i.e. in the child process: the tuning file actually
+        # loaded, or None if the camera fell back to the default tuning.
+        self._tuning_file = None
+        # Set in run(): True when auto-exposure runs exposure-first (tracking
+        # with a derived tuning file), False when the gain is pinned.
+        self._exposure_first = False
+        # Set in run() when libcamera reports no attached camera at all. The
+        # grabber is a thread, so the parent reads it directly to tell "nothing
+        # is plugged in" from "the camera stalled".
+        self.no_camera_detected = False
+        # Throttles the live gain poll in the capture loop.
+        self._last_gain_poll = 0.0
+        # Camera dropouts, read by the parent (OurPiCameraAsync.camera_state).
+        self.dropouts = 0
+        self.recovering = False
+        self.last_dropout = None  # unix time
+        self.last_recovered = None
+        self.last_power = None  # power state when the last dropout happened
+        self.gave_up = False
+        self._session_frames = 0
+        self._stalled = False
+        # The camera's own exposure and gain, sampled once a minute
+        # (_sample_exposure) for the CAMERA_EXPOSURE table; None until then.
+        self.exposure = None
+        self._last_exposure_sample = 0.0
         super().__init__(*args, **kwargs)
+
+    # How often the gain setting file is re-read, in seconds. A stat() at this
+    # rate is free next to frame capture, and a gain change lands within a
+    # second rather than at the next restart.
+    _GAIN_POLL_INTERVAL = 1.0
+
+    # How often the camera's exposure and gain are read back (seconds).
+    _EXPOSURE_SAMPLE_INTERVAL = 60.0
+
+    def _sample_exposure(self, capture):
+        """
+        Read back the exposure and gain auto-exposure chose, once a minute.
+
+        With gain adaptive, what the camera actually ran at is no longer the
+        gain setting; without these values a run's noise cannot be explained
+        afterwards. Reading the metadata takes one frame from the stream, so it
+        happens once per _EXPOSURE_SAMPLE_INTERVAL. Never raises.
+
+        Args:
+            capture: The live Picamera2 instance.
+        """
+        now = time.time()
+        if now - self._last_exposure_sample < self._EXPOSURE_SAMPLE_INTERVAL:
+            return
+        self._last_exposure_sample = now
+        try:
+            job = capture.capture_metadata(wait=False)
+            metadata = capture.wait(job, timeout=self.FRAME_TIMEOUT_S)
+            self.exposure = {
+                "exposure_us": metadata.get("ExposureTime"),
+                "analogue_gain": metadata.get("AnalogueGain"),
+                "digital_gain": metadata.get("DigitalGain"),
+            }
+        except Exception as e:
+            logging.debug(f"Could not read back exposure and gain: {e}")
+
+    def _apply_live_gain(self, capture):
+        """
+        Apply a changed analogue gain without rebuilding the camera.
+
+        Gain used to be read only when the camera was constructed, so changing
+        it meant stopping and restarting tracking - which made sweeping it
+        expensive, and repeated restarts are also what wedged libcamera during
+        bench testing. picamera2 accepts AnalogueGain on a running camera, so
+        the setting file is polled instead and applied in place.
+
+        The file is the same one the node's /update endpoint writes, so no new
+        channel is needed: setting the gain from the UI now takes effect on the
+        running experiment.
+
+        Args:
+            capture: The live Picamera2 instance.
+        """
+        if self._exposure_first:
+            return  # gain belongs to auto-exposure; setting it would pin it
+        now = time.time()
+        if now - self._last_gain_poll < self._GAIN_POLL_INTERVAL:
+            return
+        self._last_gain_poll = now
+
+        try:
+            gain = pi.get_gain_setting()
+            if gain is None or gain == self._gain:
+                return
+
+            capture.set_controls({"AnalogueGain": float(gain)})
+            logging.info("Analogue gain changed live: %s -> %s", self._gain, gain)
+            self._gain = float(gain)
+
+        except Exception as e:
+            # Never let a settings poll interrupt acquisition.
+            logging.warning(f"Could not apply a live gain change: {e}")
+
+    def _build_camera_controls(self):
+        """
+        Build the libcamera control dict for the current acquisition mode.
+
+        In exposure-decoupled (tracking) mode we set ``FrameDurationLimits`` so
+        that auto-exposure may integrate up to ``_MAX_EXPOSURE_US`` regardless of
+        the tracking throughput cap. Pinning ``FrameRate`` instead (as the video
+        path does) would clamp the maximum exposure to ``1 / FrameRate``, forcing
+        shorter, noisier exposures at higher FPS caps and corrupting the movement
+        signal used for sleep scoring (issue #222).
+
+        Returns:
+            dict: libcamera controls passed to ``create_video_configuration``.
+        """
+        if self._exposure_first:
+            # Exposure and gain both automatic, ordered by the derived tuning's
+            # custom exposure mode; the frame duration may stretch to the
+            # ceiling, which is the frame period of the tracking cap.
+            controls = {
+                "ExposureTime": 0,
+                "AwbEnable": False,
+                "FrameDurationLimits": (
+                    self._MIN_FRAME_DURATION_US,
+                    self._exposure_ceiling_us(),
+                ),
+            }
+            if libcamera_controls is not None:
+                controls["AeExposureMode"] = libcamera_controls.AeExposureModeEnum.Long
+            return controls
+
+        controls = {
+            "ExposureTime": 0,  # 0 = auto-exposure (libcamera 0.5.0 compatible)
+            "AnalogueGain": self._gain,  # Fixed gain to avoid tracking artifacts
+            "AwbEnable": False,  # Disable auto-white balance (NoIR cameras)
+        }
+
+        if libcamera_controls is not None:
+            # Reason: FrameDurationLimits alone does not buy the long exposures
+            # it looks like it does. libcamera's AGC will only ask for shutter
+            # values from its tuning file's exposure-mode table, and the
+            # "normal" table used by default stops at 66.7 ms on every Raspberry
+            # Pi tuning file (NoIR or not). So _MAX_EXPOSURE_US is unreachable,
+            # and in the dark phase, where the IR backlight alone gives about a
+            # tenth of the light the daylight LED does, the camera sits pinned
+            # at that ceiling and underexposed.
+            #
+            # The "long" table in the same file runs to 120 ms and is selected
+            # at runtime, which avoids shipping a forked tuning file per sensor.
+            # Its first four entries are identical to "normal", so it changes
+            # nothing whenever there is enough light to stay off the tail.
+            #
+            # Measured on a Pi 3, imx219, IR backlight only, gain pinned at 3.0:
+            #
+            #   normal  mean 57.4  exposure  66.7 ms  noise 1.98  SNR 29.0
+            #   long    mean 79.5  exposure 120.0 ms  noise 1.84  SNR 43.3
+            #
+            # and with the daylight LED on, normal and long are indistinguishable
+            # (SNR 81.0 against 81.9), which is the property that makes this safe
+            # to set unconditionally. Extending the table by hand to 200 ms was
+            # also tried and reached only SNR 46.7, so the forked file is not
+            # worth its maintenance.
+            #
+            # (An earlier version of this comment said the legacy firmware camera
+            # integrated for up to 200 ms at 5 fps. It did not: the legacy
+            # OurPiCameraAsync ran the sensor at target_fps=20, so exposure topped
+            # out at 50 ms with auto gain, and tracking took the latest frame.)
+            controls["AeExposureMode"] = libcamera_controls.AeExposureModeEnum.Long
+
+        if self._exposure_decoupled and not self._record_video:
+            # Reason: decouple the exposure ceiling from the tracking FPS cap.
+            # Allow long exposures (clean images) and throttle throughput in
+            # software instead of by starving the sensor of integration time.
+            controls["FrameDurationLimits"] = (
+                self._MIN_FRAME_DURATION_US,
+                self._MAX_EXPOSURE_US,
+            )
+        else:
+            # Video path (or recording during tracking): honour the exact
+            # requested frame rate for correct playback timing.
+            controls["FrameRate"] = self._target_fps
+
+        return controls
+
+    def _exposure_ceiling_us(self):
+        """
+        Return the longest exposure tracking allows: one frame period of the cap.
+
+        Returns:
+            int: Microseconds, between ``_MIN_FRAME_DURATION_US`` and
+            ``_MAX_EXPOSURE_US`` (200 ms, the 5 fps frame period).
+        """
+        if not self._target_fps:
+            return self._MAX_EXPOSURE_US
+        period = int(1e6 / self._target_fps)
+        return max(self._MIN_FRAME_DURATION_US, min(self._MAX_EXPOSURE_US, period))
+
+    def _exposure_first_tuning(self, base_path):
+        """
+        Write a copy of a tuning file whose "long" exposure mode puts exposure first.
+
+        The mode lengthens the exposure to the ceiling at gain 1.0, then raises
+        the gain up to the highest the sensor's own tables use. The copy goes to
+        a fixed path that is never removed: libcamera reads the tuning when a
+        camera manager registers the sensor, which happens again for every
+        acquisition in the process (see _select_tuning_file).
+
+        Args:
+            base_path (str): The sensor's NoIR tuning file.
+
+        Returns:
+            str: Path of the derived tuning file.
+
+        Raises:
+            ValueError: The file holds no Raspberry Pi AGC exposure modes.
+        """
+        with open(base_path) as f:
+            tuning = json.load(f)
+        ceiling = self._exposure_ceiling_us()
+        changed = 0
+        for algorithm in tuning.get("algorithms", []):
+            agc = algorithm.get("rpi.agc")
+            if not isinstance(agc, dict):
+                continue
+            for channel in agc.get("channels", [agc]):
+                modes = channel.get("exposure_modes")
+                if not modes:
+                    continue
+                # Reason: libcamera renamed the table's "shutter" to "exposure".
+                key = (
+                    "shutter" if "shutter" in next(iter(modes.values())) else "exposure"
+                )
+                top_gain = max(g for mode in modes.values() for g in mode["gain"])
+                modes[self._EXPOSURE_FIRST_MODE] = {
+                    key: [100, ceiling // 2, ceiling, ceiling],
+                    "gain": [1.0, 1.0, 1.0, float(top_gain)],
+                }
+                changed += 1
+        if not changed:
+            raise ValueError(f"no rpi.agc exposure modes in {base_path}")
+
+        directory = pi.RUNTIME_DIR
+        if not os.access(directory, os.W_OK):
+            directory = tempfile.gettempdir()
+        stem = os.path.splitext(os.path.basename(base_path))[0]
+        path = os.path.join(
+            directory, f"{stem}_exposure_first_{ceiling // 1000}ms.json"
+        )
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(tuning, f, indent=1)
+        os.replace(tmp, path)
+        return path
+
+    def _select_tuning_file(self):
+        """
+        Resolve the NoIR tuning file and point libcamera at it.
+
+        ``LIBCAMERA_RPI_TUNING_FILE`` has to be set before *anything* creates the
+        libcamera ``CameraManager``, because the Raspberry Pi pipeline handler
+        reads it exactly once, when it registers the sensor. The attached-camera
+        probe in ``run()`` creates that manager, so resolving the tuning here -
+        ahead of the probe - is what makes the setting take effect at all.
+        Setting it afterwards, which is all the constructor's ``tuning=``
+        argument does, is silently ignored and leaves the camera on libcamera's
+        default *colour* tuning: under IR illumination that returns an image
+        roughly three times too dark, with the ROI targets no longer detectable.
+
+        The path is exported as a string rather than handed to ``Picamera2`` as
+        a parsed dict. Given a dict, picamera2 dumps it to a NamedTemporaryFile
+        and points the variable at that instead; the temp file is unlinked when
+        the camera closes, so the *next* acquisition in the same process starts
+        a ``CameraManager`` aimed at a path that no longer exists. libcamera
+        then fails to register the sensor at all, and every later attempt
+        reports "no camera number 0" until the process restarts - which is why
+        one failed tracking run used to wedge the camera until reboot.
+
+        Nothing here is reported at error level. Resolving has to happen before
+        the attached-camera probe, but complaining has to happen after it: when
+        no sensor is plugged in there is no tuning file to resolve either, and a
+        tuning error printed first is what used to send people looking for a
+        tuning bug instead of a ribbon cable. The caller logs the returned
+        diagnostic once it knows the hardware is really there.
+
+        Returns:
+            tuple: ``(path, diagnostic)``. ``path`` is the absolute path to the
+                tuning file, or None when none could be resolved or it is not
+                loadable; ``diagnostic`` is then the message the caller must log
+                loudly - silently running on the default tuning changes
+                auto-exposure with no trace in the data (see issue #222).
+        """
+        degraded = (
+            "Falling back to the default tuning - auto-exposure will behave "
+            "differently and this run is NOT comparable with correctly tuned ones."
+        )
+        tuning_path = pi.get_camera_tuning_file()
+        diagnostic = None
+
+        if tuning_path:
+            try:
+                # Parsed purely to validate. A malformed file has to fail here,
+                # where we can still name it, rather than inside libcamera,
+                # where an unloadable tuning stops the sensor registering and so
+                # masquerades as absent hardware.
+                Picamera2.load_tuning_file(
+                    os.path.basename(tuning_path), dir=os.path.dirname(tuning_path)
+                )
+            except Exception as e:
+                diagnostic = (
+                    f"Failed to load NoIR tuning file {tuning_path}: {e}. {degraded}"
+                )
+                tuning_path = None
+        else:
+            diagnostic = (
+                f"No NoIR tuning file could be resolved for this camera. {degraded}"
+            )
+
+        # Tracking runs auto-exposure exposure-first, from a derived copy of the
+        # tuning; video keeps the pinned gain and the exact frame rate.
+        self._exposure_first = False
+        if tuning_path and self._exposure_decoupled and not self._record_video:
+            try:
+                tuning_path = self._exposure_first_tuning(tuning_path)
+                self._exposure_first = True
+            except Exception as e:
+                logging.warning(
+                    f"Could not derive the exposure-first tuning from {tuning_path}: "
+                    f"{e}. Tracking with the gain pinned at {self._gain} instead."
+                )
+
+        if tuning_path:
+            os.environ["LIBCAMERA_RPI_TUNING_FILE"] = tuning_path
+        else:
+            # Reason: a value left over from an earlier acquisition in this
+            # process would otherwise still be in force here.
+            os.environ.pop("LIBCAMERA_RPI_TUNING_FILE", None)
+
+        return tuning_path, diagnostic
 
     def run(self):
         """
@@ -683,35 +1095,172 @@ class PiFrameGrabber2(PiFrameGrabber):
 
         Picamera2.set_logging(logging.ERROR)
 
+        # NoIR tuning is unconditional: an ethoscope cannot work without an IR
+        # pass-through camera, so this was never a meaningful user choice. The
+        # tuning *file* does vary by sensor and by Pi generation, which the
+        # resolver handles; it used to be hardcoded to imx219 on the vc4 path,
+        # so every other sensor silently fell back to the default colour tuning
+        # and got different auto-exposure behaviour (issue #222).
+        #
+        # Reason: this has to come before the probe below, which starts the
+        # libcamera CameraManager and with it freezes the tuning choice for the
+        # rest of the process. See _select_tuning_file(), which stays silent so
+        # that the probe below still gets to name the real fault first.
+        self._tuning_file, tuning_problem = self._select_tuning_file()
+
+        # Ask libcamera what it can see before touching anything else. A camera
+        # that is absent from the CSI bus used to surface as "IndexError: list
+        # index out of range" thrown from inside picamera2 (global_camera_info()
+        # [camera_num]), preceded by a complaint about the NoIR tuning file that
+        # sent people looking for a tuning bug - two symptoms of the same
+        # missing sensor, neither of them naming it. Worse, "list index out of
+        # range" matches none of the keywords in the except branch below, so the
+        # grabber never signalled the parent and startup burned the full 30 s
+        # frame timeout before reporting an unrelated cause.
         try:
-            # Check machine NoIR setting to determine tuning approach
-            from ethoscope.utils import pi
-
-            use_noir_tuning = pi.get_noir_setting()
-
-            if use_noir_tuning:
-                # Force NoIR tuning file for cameras with IR pass-through filters
-                logging.info(
-                    "Creating Picamera2 instance with forced NoIR tuning for IR pass-through filter"
+            attached = Picamera2.global_camera_info()
+        except Exception as e:
+            # Never let the diagnostic itself stop the run: if something is
+            # genuinely wrong, constructing the camera below will say so.
+            logging.warning(f"Could not query the list of attached cameras: {e}")
+        else:
+            if not attached:
+                self.no_camera_detected = True
+                logging.error(
+                    "No camera detected on the CSI bus: libcamera reports zero "
+                    "attached cameras. This is a hardware or wiring fault, not "
+                    "a software one - check the ribbon cable is seated at both "
+                    "ends and the right way round, then confirm with "
+                    "'vcgencmd get_camera' (a healthy device reports "
+                    "detected=1, libcamera interfaces=1)."
                 )
-                try:
-                    capture = Picamera2(
-                        tuning=Picamera2.load_tuning_file(
-                            "/usr/share/libcamera/ipa/rpi/vc4/imx219_noir.json"
-                        )
+                # Signals "no camera" to the parent, as in PiFrameGrabber.run().
+                self._queue.put(None)
+                return
+
+        # A camera really is attached, so a tuning complaint now points at the
+        # tuning rather than away from a missing sensor.
+        if tuning_problem:
+            logging.error(tuning_problem)
+        else:
+            logging.info(f"Using NoIR tuning file: {self._tuning_file}")
+        if self._exposure_first:
+            logging.info(
+                "Exposure-first auto-exposure: up to "
+                f"{self._exposure_ceiling_us() // 1000} ms before any gain"
+            )
+
+        self._run_sessions()
+
+    def _run_sessions(self):
+        """
+        Capture until stopped, reopening the camera after it stalls (tracking).
+
+        Reason: on a weak power supply the camera's frontend times out, after
+        which capture_array() never returns and the run used to end 30 s later.
+        A stall now closes this Picamera2 and opens a new one, so the run goes on
+        with a gap. Recording keeps a single session (its loop does not stall-check).
+        """
+        attempt = 0  # consecutive reopens that have not yet produced a frame
+        while True:
+            try:
+                self._session(reopening=attempt > 0)
+                return
+            except CameraStalled as e:
+                if self._session_frames:
+                    # A working camera stalled: a new dropout.
+                    self.dropouts += 1
+                    self.last_dropout = time.time()
+                    self.last_power = self._power_state()
+                    self.recovering = True
+                    attempt = 1
+                    logging.error(
+                        f"Camera dropout {self.dropouts} ({e}); power: "
+                        f"{self.last_power}. Reopening the camera."
                     )
-                    logging.info("Successfully loaded NoIR tuning file")
-                except Exception as e:
-                    logging.warning(
-                        f"Failed to load NoIR tuning file, falling back to automatic detection: {e}"
-                    )
-                    capture = Picamera2()
-            else:
-                # Use automatic tuning detection for dynamic day/night adaptation
-                logging.info(
-                    "Creating Picamera2 instance with automatic tuning detection for dynamic light adaptation"
+                else:
+                    attempt += 1
+                    logging.error(f"Camera reopen {attempt - 1} failed: {e}")
+            if attempt > self.MAX_REOPEN_ATTEMPTS:
+                logging.error(
+                    f"Giving up on the camera after {self.MAX_REOPEN_ATTEMPTS} "
+                    "failed reopens"
                 )
-                capture = Picamera2()
+                self.gave_up = True
+                self.recovering = False
+                self._queue.put(None)  # ends the parent's iteration
+                return
+            backoff = self.REOPEN_BACKOFF_S[
+                min(attempt - 1, len(self.REOPEN_BACKOFF_S) - 1)
+            ]
+            if self._wait_or_stop(backoff):
+                return
+
+    def _wait_or_stop(self, seconds):
+        """
+        Sleep in 1-s steps, returning early (True) if a stop was requested.
+
+        Args:
+            seconds (float): How long to wait.
+
+        Returns:
+            bool: True if the grabber was asked to stop.
+        """
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if not self._stop_queue.empty():
+                self._stop_queue.get()
+                self._stop_queue.task_done()
+                return True
+            time.sleep(min(1.0, max(0.0, deadline - time.time())))
+        return False
+
+    @staticmethod
+    def _power_state():
+        """'under-voltage', 'ok' or 'unknown', for the dropout log."""
+        try:
+            under = pi.underPowered()
+        except Exception:
+            return "unknown"
+        return {True: "under-voltage", False: "ok"}.get(under, "unknown")
+
+    def _capture_frame(self, capture):
+        """
+        Capture one frame, raising CameraStalled if none comes in time.
+
+        Args:
+            capture: The running Picamera2.
+
+        Returns:
+            np.ndarray: The YUV420 frame.
+        """
+        job = capture.capture_array("main", wait=False)
+        try:
+            return capture.wait(job, timeout=self.FRAME_TIMEOUT_S)
+        except (TimeoutError, concurrent.futures.TimeoutError) as e:
+            self._stalled = True
+            raise CameraStalled(f"no frame for {self.FRAME_TIMEOUT_S} s") from e
+
+    def _session(self, reopening=False):
+        """
+        One camera session: open, configure, capture until stopped or stalled.
+
+        Args:
+            reopening (bool): True when this reopens the camera after a dropout.
+        """
+        self._session_frames = 0
+        self._stalled = False
+        try:
+            # tuning=None is exactly Picamera2(), so the degraded case needs no
+            # branch of its own. The environment variable set by
+            # _select_tuning_file() is what libcamera actually honours; passing
+            # the path here keeps the two in step and states the intent.
+            capture = Picamera2(tuning=self._tuning_file)
+
+            # Record the outcome where the parent process (and so the node) can
+            # see it: a silent fallback to default tuning is exactly the kind of
+            # per-device difference that made #222 hard to diagnose.
+            pi.set_camera_tuning_status(self._tuning_file)
 
             with capture:
                 logging.info(
@@ -739,15 +1288,12 @@ class PiFrameGrabber2(PiFrameGrabber):
                     f"Configuring camera with resolution: {w}x{h}, fps: {self._target_fps}"
                 )
 
-                # Configure camera controls optimized for tracking (prioritize exposure over gain)
-                camera_controls = {
-                    "FrameRate": self._target_fps,
-                    "ExposureTime": 0,  # 0 = auto-exposure (libcamera 0.5.0 compatible)
-                    "AnalogueGain": self._gain,  # Fixed gain to avoid tracking artifacts
-                    "AwbEnable": False,  # Disable auto-white balance (NoIR cameras)
-                    # Prioritize exposure adjustments over gain to minimize noise artifacts
-                    # that interfere with background subtraction tracking algorithms
-                }
+                # Configure camera controls optimized for tracking (prioritize
+                # exposure over gain to minimize noise artifacts that interfere
+                # with background subtraction tracking algorithms). In tracking
+                # mode the exposure ceiling is decoupled from the FPS cap; in
+                # video mode the exact frame rate is pinned. See issue #222.
+                camera_controls = self._build_camera_controls()
 
                 # Note: Automatic tuning detection allows libcamera to choose optimal settings
                 # for current illumination conditions (day/night, visible/IR light)
@@ -763,7 +1309,12 @@ class PiFrameGrabber2(PiFrameGrabber):
                 logging.info("Camera configured successfully")
 
                 # Explicitly configure exposure/gain after configuration (libcamera 0.5.0 compatible)
-                capture.set_controls({"ExposureTime": 0, "AnalogueGain": self._gain})
+                if self._exposure_first:
+                    capture.set_controls({"ExposureTime": 0})
+                else:
+                    capture.set_controls(
+                        {"ExposureTime": 0, "AnalogueGain": self._gain}
+                    )
 
                 # Log auto-exposure status for debugging
                 try:
@@ -827,8 +1378,34 @@ class PiFrameGrabber2(PiFrameGrabber):
                 else:
                     capture.start()
 
+                    # Reason: when the exposure ceiling is decoupled from the FPS
+                    # cap, the sensor may free-run faster than we want to track.
+                    # Cap the *emission* rate in software so CPU load stays
+                    # bounded (the role maxfps_setting used to play) without
+                    # constraining exposure. See issue #222.
+                    min_interval = (
+                        1.0 / self._target_fps
+                        if self._exposure_decoupled and self._target_fps
+                        else 0.0
+                    )
+                    last_emit = time.time()
+                    # After a reopen, auto-exposure starts over: drop its first frames.
+                    warm_until = time.time() + self.WARMUP_S if reopening else 0.0
+
                     while self._stop_queue.empty():
-                        frame = capture.capture_array("main")
+                        self._apply_live_gain(capture)
+                        self._sample_exposure(capture)
+
+                        frame = self._capture_frame(capture)
+                        if time.time() < warm_until:
+                            continue
+                        if self.recovering:
+                            self.recovering = False
+                            self.last_recovered = time.time()
+                            logging.warning(
+                                f"Camera back after dropout {self.dropouts}"
+                            )
+                        self._session_frames += 1
 
                         # As for picamera, we take arrays in YUV420 format and then get only the Y channel. The slicing, however, is different.
                         # from the picamera2 manual, pg 37 https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf
@@ -838,6 +1415,12 @@ class PiFrameGrabber2(PiFrameGrabber):
 
                         self._queue.put(frame[:h, :])
 
+                        if min_interval:
+                            elapsed = time.time() - last_emit
+                            if elapsed < min_interval:
+                                time.sleep(min_interval - elapsed)
+                            last_emit = time.time()
+
                     logging.info(
                         "The stop queue is not empty. This signals it is time to stop acquiring frames"
                     )
@@ -845,7 +1428,14 @@ class PiFrameGrabber2(PiFrameGrabber):
                     self._stop_queue.task_done()
                     capture.stop()
 
+        except CameraStalled:
+            raise
         except Exception as e:
+            if reopening or self._stalled:
+                # Reason: a reopen that fails (camera still busy, sensor not back
+                # yet), or a close that fails after a stall, is one more attempt
+                # for _run_sessions, not the end of the run.
+                raise CameraStalled(f"camera unavailable: {e}") from e
             # Check if this is a camera hardware issue or PiCamera2 compatibility issue
             error_msg = str(e).lower()
             logging.error(f"PiFrameGrabber2 exception: {e}")
@@ -898,6 +1488,9 @@ class PiFrameGrabber2(PiFrameGrabber):
 
 
 class OurPiCameraAsync(BaseCamera):
+    FRAME_WAIT_S = 30  # no frame for this long, outside a recovery, ends the run
+    MAX_RECOVERY_WAIT_S = 15 * 60  # cap on waiting for a grabber that is reopening
+
     _description = {
         "overview": "Default class to acquire frames from the raspberry pi camera asynchronously.",
         "arguments": [],
@@ -971,17 +1564,17 @@ class OurPiCameraAsync(BaseCamera):
         if USE_PICAMERA2:
             self._perform_camera_cleanup(delay=1.0)
 
-        # Get target FPS from system setting if not specified
-        if target_fps is None:
+        # The maxfps_setting is a *tracking* speed limit, used to cap CPU load
+        # during real-time analysis. It must NOT throttle video acquisition, nor
+        # constrain the sensor exposure time (issue #222).
+        # Reason: tracking instantiates the camera without an explicit target_fps,
+        # so it falls back to (and is bounded by) maxfps_setting. The video
+        # recorder always passes an explicit fps, which we honour as-is. Only in
+        # the tracking case do we decouple the exposure ceiling from target_fps
+        # and enforce the throughput cap in software.
+        is_tracking = target_fps is None
+        if is_tracking:
             target_fps = pi.get_maxfps_setting()
-
-        # Apply max FPS constraint
-        max_fps = pi.get_maxfps_setting()
-        if target_fps > max_fps:
-            logging.warning(
-                f"Requested FPS {target_fps} exceeds maximum {max_fps}, using {max_fps}"
-            )
-            target_fps = max_fps
 
         w, h = target_resolution
         if not isinstance(target_fps, int):
@@ -992,6 +1585,8 @@ class OurPiCameraAsync(BaseCamera):
 
         self._queue = queue.Queue(maxsize=1)
         self._stop_queue = queue.Queue(maxsize=1)
+        # Set by interrupt() (Monitor.stop) so a stop works even while waiting.
+        self._interrupted = threading.Event()
 
         # Retry initialization with fallback mechanisms
         while self._initialization_attempts < self._max_initialization_attempts:
@@ -1036,6 +1631,7 @@ class OurPiCameraAsync(BaseCamera):
                     self._stop_queue,
                     *args,
                     video_prefix=video_prefix,
+                    exposure_decoupled=is_tracking,
                     **kwargs,
                 )
 
@@ -1050,6 +1646,20 @@ class OurPiCameraAsync(BaseCamera):
 
                     # Check if camera hardware is not available
                     if first_frame is None:
+                        # A grabber that found no camera at all will find none
+                        # on the next attempt either. Fail now, naming the
+                        # cause, instead of spending a second attempt to report
+                        # it as a frame timeout.
+                        if getattr(self._p, "no_camera_detected", False):
+                            # Reason: phrasing must include "Camera hardware not
+                            # available" so ControlThread._run() routes this to
+                            # the gentle stopped-with-error path.
+                            raise EthoscopeException(
+                                "Camera hardware not available: no camera is "
+                                "attached to the CSI bus (libcamera sees none). "
+                                "Check the ribbon cable is seated at both ends "
+                                "and the right way round."
+                            )
                         logging.error(
                             "Camera hardware not available - no video capabilities"
                         )
@@ -1091,6 +1701,13 @@ class OurPiCameraAsync(BaseCamera):
                 )
                 if hasattr(self, "_p"):
                     self._cleanup_frame_grabber(force_global_cleanup=True)
+
+                # No camera on the bus is terminal: another attempt cannot
+                # attach one, and it would end up reported as a frame timeout
+                # with the real cause lost. Let it out now.
+                if getattr(getattr(self, "_p", None), "no_camera_detected", False):
+                    raise
+
                 time.sleep(2.0)
 
                 # Check if this is a picamera2-specific error that should trigger fallback
@@ -1138,25 +1755,27 @@ class OurPiCameraAsync(BaseCamera):
                                  Only use for actual hardware failures, not normal operation.
         """
         try:
-            # Signal the frame grabber to stop
-            self._stop_queue.put(None)
+            # Signal the frame grabber to stop. Reason: put_nowait, as a second
+            # call would otherwise block forever on the full (maxsize 1) queue.
+            try:
+                self._stop_queue.put_nowait(None)
+            except queue.Full:
+                pass  # a stop is already pending
 
             # Empty the frames queue to prevent blocking
             while not self._queue.empty():
                 self._queue.get()
 
-            # Wait for the process to finish with timeout
+            # Wait for the thread to finish with timeout. A thread cannot be
+            # terminated; one stuck in the camera is a daemon and dies with us.
             self._p.join(5)
-            logging.warning("Framegrabber thread joined")
+            if self._p.is_alive():
+                logging.error("Frame grabber thread did not stop within 5 s")
+            else:
+                logging.warning("Framegrabber thread joined")
 
         except Exception as cleanup_e:
             logging.error(f"Error during frame grabber cleanup: {cleanup_e}")
-            # Force terminate if join fails
-            if self._p.is_alive():
-                self._p.terminate()
-                self._p.join(1)
-                if self._p.is_alive():
-                    logging.error("Could not terminate frame grabber process")
 
         finally:
             # Additional cleanup for Picamera2 global state - only on actual failures
@@ -1206,16 +1825,76 @@ class OurPiCameraAsync(BaseCamera):
         logging.info("Requesting grabbing process to stop!")
         self._cleanup_frame_grabber()  # Normal shutdown - use gentle cleanup
 
+    def interrupt(self):
+        """Stop waiting for frames: the next ``_next_image`` returns None."""
+        self._interrupted.set()
+
+    def camera_state(self):
+        """
+        Report camera dropouts, for the device info and the CAMERA_EVENTS table.
+
+        Returns:
+            dict: dropouts, recovering, last_dropout, last_recovered (unix times),
+            last_power and gave_up.
+        """
+        grabber = self._p
+        return {
+            "dropouts": getattr(grabber, "dropouts", 0),
+            "recovering": getattr(grabber, "recovering", False),
+            "last_dropout": getattr(grabber, "last_dropout", None),
+            "last_recovered": getattr(grabber, "last_recovered", None),
+            "last_power": getattr(grabber, "last_power", None),
+            "gave_up": getattr(grabber, "gave_up", False),
+        }
+
+    def exposure_state(self):
+        """
+        Report the exposure and gain the camera last ran at.
+
+        Returns:
+            dict | None: exposure_us, analogue_gain and digital_gain, or None
+            before the first sample.
+        """
+        exposure = getattr(self._p, "exposure", None)
+        return dict(exposure) if exposure else None
+
+    def _next_time_image(self):
+        # Reason: stamp the frame once it has arrived. The base class stamps
+        # before the blocking get, so the first frame after a camera dropout
+        # carried the time from before the stall.
+        im = self._next_image()
+        t = self._time_stamp()
+        self._frame_idx += 1
+        return t, im
+
     def _next_image(self):
+        """
+        Wait for the next frame, through a camera dropout if the grabber is reopening.
+
+        Returns:
+            np.ndarray | None: The frame, or None when interrupted or when the
+            grabber gave up (which ends the iteration).
+
+        Raises:
+            EthoscopeException: No frame for FRAME_WAIT_S outside a recovery, or
+            for MAX_RECOVERY_WAIT_S during one.
+        """
         self.fps = self._frame_idx / (time.time() - self._start_time)
-
-        try:
-            return self._queue.get(timeout=30)
-
-        except Exception as e:
-            raise EthoscopeException(
-                "Could not get frame from camera\n%s", traceback.format_exc()
-            ) from e
+        waited = 0
+        while True:
+            if self._interrupted.is_set():
+                return None
+            try:
+                return self._queue.get(timeout=1)
+            except queue.Empty:
+                waited += 1
+            recovering = getattr(self._p, "recovering", False)
+            limit = self.MAX_RECOVERY_WAIT_S if recovering else self.FRAME_WAIT_S
+            if waited >= limit:
+                raise EthoscopeException(
+                    f"Could not get frame from camera: none for {waited} s"
+                    + (" while it was being reopened" if recovering else "")
+                )
 
 
 if __name__ == "__main__":

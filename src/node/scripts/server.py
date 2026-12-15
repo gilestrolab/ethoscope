@@ -16,17 +16,21 @@ from ethoscope_node.api import (
     DatabaseAPI,
     DeviceAPI,
     FileAPI,
+    IncubatorAPI,
     NodeAPI,
     ROITemplateAPI,
     SensorAPI,
     SetupAPI,
+    StorageAPI,
     TunnelUtils,
 )
 from ethoscope_node.auth import AuthMiddleware
 from ethoscope_node.scanner.ethoscope_scanner import EthoscopeScanner
+from ethoscope_node.scanner.incubator_scanner import IncubatorScanner
 from ethoscope_node.scanner.sensor_scanner import SensorScanner
 from ethoscope_node.utils.configuration import EthoscopeConfiguration, ensure_ssh_keys
 from ethoscope_node.utils.etho_db import ExperimentalDB
+from ethoscope_node.utils.node_runs import locate_download
 
 # Constants
 DEFAULT_PORT = 80
@@ -136,6 +140,8 @@ class EthoscopeNodeServer:
         self.config: EthoscopeConfiguration | None = None
         self.device_scanner: EthoscopeScanner | None = None
         self.sensor_scanner: SensorScanner | None = None
+        self.incubator_scanner: IncubatorScanner | None = None
+        self.incubator_reconciler = None  # ethoscope_node.incubators.Reconciler
         self.database: ExperimentalDB | None = None
         self.tunnel_utils: TunnelUtils | None = None
 
@@ -143,23 +149,40 @@ class EthoscopeNodeServer:
         self.tmp_imgs_dir: str | None = None
         self.ethoscope_data_dir: str | None = ethoscope_data_dir
         self.results_dir: str | None = os.path.join(ethoscope_data_dir, "results")
+        self.videos_dir: str | None = os.path.join(ethoscope_data_dir, "videos")
         self.sensors_dir: str | None = os.path.join(ethoscope_data_dir, "sensors")
         self.roi_templates_dir: str | None = os.path.join(
             ethoscope_data_dir, "roi_templates"
         )
 
-        self.config_dir: str | None = config_dir
+        # Resolve the config dir once (explicit CLI arg -> $ETHOSCOPE_CONFIG_DIR ->
+        # {data_dir}/config) and propagate to the module-level defaults that
+        # EthoscopeConfiguration / ExperimentalDB read. Single source of truth, so
+        # downstream code can rely on self.config_dir always being a real path.
+        from ethoscope_node.utils.configuration import set_default_config_file
+        from ethoscope_node.utils.etho_db import set_default_config_dir
+        from ethoscope_node.utils.paths import (
+            migrate_legacy_config_dir,
+            resolve_config_dir,
+        )
 
-        # Set module-level defaults for configuration and database paths if custom config_dir provided
-        if config_dir:
-            from ethoscope_node.utils.configuration import set_default_config_file
-            from ethoscope_node.utils.etho_db import set_default_config_dir
+        self.config_dir: str = resolve_config_dir(
+            explicit=config_dir, data_dir=ethoscope_data_dir
+        )
 
-            set_default_config_dir(config_dir)
-            set_default_config_file(os.path.join(config_dir, "ethoscope.conf"))
+        # One-time upgrade migration: pull config from the historical
+        # /etc/ethoscope default into the resolved dir before anything reads it,
+        # so an already-configured node doesn't re-run the setup wizard. Must
+        # happen before EthoscopeConfiguration / ExperimentalDB are instantiated.
+        migrated = migrate_legacy_config_dir(self.config_dir)
+        if migrated:
             self.logger.info(
-                f"Set module-level defaults to use config directory: {config_dir}"
+                f"Migrated legacy config into {self.config_dir}: {migrated}"
             )
+
+        set_default_config_dir(self.config_dir)
+        set_default_config_file(os.path.join(self.config_dir, "ethoscope.conf"))
+        self.logger.info(f"Using config directory: {self.config_dir}")
 
         # System configuration
         self.is_dockerized = os.path.exists("/.dockerenv")
@@ -228,11 +251,13 @@ class EthoscopeNodeServer:
             DeviceAPI,
             BackupAPI,
             SensorAPI,
+            IncubatorAPI,
             ROITemplateAPI,
             NodeAPI,
             FileAPI,
             DatabaseAPI,
             SetupAPI,
+            StorageAPI,
             TunnelUtils,
             AuthAPI,
             BugReportAPI,
@@ -271,11 +296,7 @@ class EthoscopeNodeServer:
 
             # Ensure SSH keys exist
             try:
-                keys_dir = (
-                    os.path.join(self.config_dir, "keys")
-                    if self.config_dir
-                    else "/etc/ethoscope/keys"
-                )
+                keys_dir = os.path.join(self.config_dir, "keys")
                 private_key_path, public_key_path = ensure_ssh_keys(keys_dir)
                 self.logger.info(
                     f"SSH keys ready: {private_key_path}, {public_key_path}"
@@ -349,7 +370,7 @@ class EthoscopeNodeServer:
                 # Pass config_dir explicitly to scanner as it needs it for SSH key management
                 self.device_scanner = EthoscopeScanner(
                     results_dir=self.results_dir,
-                    config_dir=self.config_dir or "/etc/ethoscope",
+                    config_dir=self.config_dir,
                     config=self.config,
                 )
                 self.device_scanner.start()
@@ -370,6 +391,42 @@ class EthoscopeNodeServer:
                 self.logger.warning(f"Failed to start sensor scanner: {e}")
                 self.logger.warning("Continuing without sensor scanner")
                 self.sensor_scanner = None
+
+            # Initialize incubator scanner (polls /telemetry of WiFi units)
+            try:
+                self.incubator_scanner = IncubatorScanner(
+                    results_dir=self.sensors_dir,
+                )
+                self.incubator_scanner.start()
+                self.logger.info("Incubator scanner started")
+            except Exception as e:
+                self.logger.warning(f"Failed to start incubator scanner: {e}")
+                self.logger.warning("Continuing without incubator scanner")
+                self.incubator_scanner = None
+
+            # Reconciler: re-push DB schedules to drifted firmware on a slow tick.
+            # Best-effort; failures are warn-only. Only enable when both scanner
+            # and database are available.
+            if self.incubator_scanner is not None and self.database is not None:
+                try:
+                    from ethoscope_node.api.incubator_storage_adapter import (
+                        ExperimentalDBIncubatorStorage,
+                    )
+                    from ethoscope_node.incubators import (
+                        IncubatorFirmwareClient,
+                        Reconciler,
+                    )
+
+                    self.incubator_reconciler = Reconciler(
+                        ExperimentalDBIncubatorStorage(self.database),
+                        self.incubator_scanner,
+                        IncubatorFirmwareClient(),
+                    )
+                    self.incubator_reconciler.start()
+                    self.logger.info("Incubator reconciler started")
+                except Exception as e:
+                    self.logger.warning(f"Failed to start incubator reconciler: {e}")
+                    self.incubator_reconciler = None
 
             self._setup_api_modules()
 
@@ -407,6 +464,20 @@ class EthoscopeNodeServer:
                 self.logger.info("Sensor scanner stopped")
             except Exception as e:
                 self.logger.warning(f"Error stopping sensor scanner: {e}")
+
+        if self.incubator_reconciler:
+            try:
+                self.incubator_reconciler.stop()
+                self.logger.info("Incubator reconciler stopped")
+            except Exception as e:
+                self.logger.warning(f"Error stopping incubator reconciler: {e}")
+
+        if self.incubator_scanner:
+            try:
+                self.incubator_scanner.stop()
+                self.logger.info("Incubator scanner stopped")
+            except Exception as e:
+                self.logger.warning(f"Error stopping incubator scanner: {e}")
 
         if self.tmp_imgs_dir and os.path.exists(self.tmp_imgs_dir):
             try:
@@ -461,8 +532,28 @@ class EthoscopeNodeServer:
     def _serve_tmp_static(self, filepath):
         return bottle.static_file(filepath, root=self.tmp_imgs_dir)
 
+    def _download_roots(self) -> dict[str, str]:
+        """Every folder whose files the node may hand out for download."""
+        roots = {
+            "results": self.results_dir,
+            "videos": self.videos_dir,
+            "sensors": self.sensors_dir,
+        }
+        try:
+            for key, folder in self.config.content["folders"].items():
+                roots[f"config_{key}"] = folder.get("path")
+        except (AttributeError, KeyError, TypeError):
+            pass
+        return {k: v for k, v in roots.items() if v}
+
     def _serve_download(self, filepath):
-        return bottle.static_file(filepath, root="/", download=filepath)
+        # Reason: this used to serve any file from "/" (keys, /etc/shadow when run
+        # as root). Only the node's data folders are downloadable.
+        try:
+            root, rel = locate_download("/" + filepath, self._download_roots())
+        except ValueError:
+            return bottle.HTTPError(403, "Only files in the node's data folders")
+        return bottle.static_file(rel, root=root, download=os.path.basename(rel))
 
     def _get_favicon(self):
         return self._serve_static("img/favicon.ico")
@@ -475,14 +566,17 @@ class EthoscopeNodeServer:
         # (but skip if reconfigure is explicitly requested)
         if not reconfigure:
             try:
-                if self.config and self.config.is_setup_required():
-                    self.logger.info(
-                        "Setup required, redirecting to installation wizard"
-                    )
-                    return bottle.redirect("/#!/installation-wizard")
+                setup_required = bool(self.config and self.config.is_setup_required())
             except Exception as e:
                 self.logger.warning(f"Error checking setup status: {e}")
                 # Continue to serve index.html if there's an error checking setup
+                setup_required = False
+            # Reason: bottle.redirect() works by raising HTTPResponse, so it must not sit
+            # inside the try above, whose except used to swallow it. The target must not be
+            # "/": browsers do not send the "#!..." part, so "/#!/..." would redirect forever.
+            if setup_required:
+                self.logger.info("Setup required, redirecting to installation wizard")
+                return bottle.redirect("/installation-wizard#!/installation-wizard")
 
         return bottle.static_file("index.html", root=STATIC_DIR)
 
@@ -632,12 +726,15 @@ def parse_command_line():
         default=env_data_dir,
         help=f'Root directory for all result files (default: "{env_data_dir}")',
     )
+    from ethoscope_node.utils.paths import resolve_config_dir
+
+    default_config_dir = env_config_dir or resolve_config_dir(data_dir=env_data_dir)
     parser.add_argument(
         "-c",
         "--configuration",
         dest="config_dir",
         default=env_config_dir,
-        help=f"Path to configuration directory (default: {env_config_dir or '/etc/ethoscope'})",
+        help=f"Path to configuration directory (default: {default_config_dir})",
     )
 
     return parser.parse_args()

@@ -2,12 +2,13 @@
 Description=Ethoscope video-only backup service using rsync
 Wants=ntpd.service clock.service network-online.target
 After=ntpd.service clock.service network-online.target
-Conflicts=ethoscope_backup_unified.service
+Conflicts=ethoscope_backup_unified.service ethoscope_backup_sqlite.service
 
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/ethoscope/src/node/scripts/
+EnvironmentFile=-/etc/ethoscope/environment
 ExecStart=/usr/bin/python /opt/ethoscope/src/node/scripts/rsync_backup_tool.py --videos-only
 RestartSec=5
 Restart=always

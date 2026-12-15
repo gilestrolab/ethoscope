@@ -1,5 +1,7 @@
+import functools
 import logging
 import os
+import subprocess
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,6 +28,35 @@ class UnexpectedAction(Exception):
     pass
 
 
+# Reason: a GitPython Repo is not thread-safe. It reads objects through one long-lived
+# `git cat-file --batch` pipe, and cheroot serves requests on several threads; the
+# updater page asks for /bare/update and /devices at once. Two readers interleaving on
+# the pipe leave it out of step for good, and every later read parses garbage
+# ("binascii.Error: Odd-length string", 2026-11-19) until the service restarts. One lock
+# covers both repositories (the bare one and this checkout); the git work is short.
+GIT_LOCK = threading.RLock()
+
+
+def git_serialised(fn):
+    """
+    Run *fn* holding GIT_LOCK, so that no other request touches a repository meanwhile.
+
+    Args:
+        fn (Callable): A function that uses GitPython objects, including lazy reads of
+            the commits it returns.
+
+    Returns:
+        Callable: *fn*, serialised.
+    """
+
+    @functools.wraps(fn)
+    def serialised(*args, **kwargs):
+        with GIT_LOCK:
+            return fn(*args, **kwargs)
+
+    return serialised
+
+
 # Action constants
 ACTION_UPDATE = "update"
 ACTION_SWITCH_BRANCH = "swBranch"
@@ -37,14 +68,24 @@ ACTION_RESTART_DAEMON = "restart_daemon"
 ACTION_CHANGE_BRANCH = "change_branch"
 
 
-def monitored_paths():
-    """Get the monitored paths based on device type"""
-    MONITORED_PATHS = {
-        "NODE": ["src/node", "services", "src/updater", "accessories"],
-        "ETHOSCOPE": ["src/ethoscope", "services", "src/updater", "accessories"],
-    }
+MONITORED_PATHS = {
+    "NODE": ["src/node", "services", "src/updater", "accessories"],
+    "ETHOSCOPE": ["src/ethoscope", "services", "src/updater", "accessories"],
+}
 
-    return MONITORED_PATHS["NODE"] if is_node else MONITORED_PATHS["ETHOSCOPE"]
+
+def monitored_paths(for_node=None):
+    """
+    Get the paths whose changes make an update worth doing.
+
+    :param for_node: whether to answer for a node. Defaults to this machine's own
+        role; pass False to ask about a device from the node, which is what the node
+        does when judging the ethoscopes it manages.
+    """
+    if for_node is None:
+        for_node = is_node
+
+    return MONITORED_PATHS["NODE"] if for_node else MONITORED_PATHS["ETHOSCOPE"]
 
 
 def _schedule_restart(delay=5):
@@ -57,6 +98,21 @@ def _schedule_restart(delay=5):
     timer.start()
 
 
+def _reboot():
+    """Reboot this machine (a device: see ``device(ACTION_UPDATE)`` with then=reboot)."""
+    logging.info("Rebooting after the software update")
+    subprocess.call("reboot")
+
+
+def _schedule_reboot(delay=5):
+    """Schedule a reboot after a delay, so the HTTP response can be sent first."""
+    logging.info(f"Scheduling a reboot in {delay}s")
+    timer = threading.Timer(delay, _reboot)
+    timer.daemon = True
+    timer.start()
+
+
+@git_serialised
 def handle_node_update():
     """Handle local node update operation"""
     try:
@@ -73,6 +129,7 @@ def handle_node_update():
         return {"status": "error", "device_id": "node", "error": str(e)}
 
 
+@git_serialised
 def handle_node_branch_change(new_branch):
     """Handle local node branch change operation"""
     try:
@@ -194,6 +251,13 @@ def process_device_restart(device):
 app = bottle.Bottle()
 STATIC_DIR = "./static"
 
+# Set for real in __main__ once the command line has been parsed. Declared here so the
+# module can be imported -- and its routing logic tested -- without starting a server.
+is_node = False
+device_id = None
+bare_repo_updater = None
+ethoscope_updater = None
+
 ##################
 # Bottle framework
 ##################
@@ -224,6 +288,7 @@ def index():
 
 
 @app.get("/device/<action>/<id>")
+@git_serialised
 def device(action, id):
     """
     Control update state / get info about a node or device
@@ -277,17 +342,29 @@ def device(action, id):
             return {"available_branches": str(ethoscope_updater.available_branches())}
 
         if action == ACTION_UPDATE:
-            old_commit, _ = ethoscope_updater.get_local_and_origin_commits()
-            ethoscope_updater.update_active_branch()
-            new_commit, _ = ethoscope_updater.get_local_and_origin_commits()
+            # Reason: ?then=reboot is how a device renamed with "software update"
+            # ticked updates (device_server._update_then_reboot). Its new identity
+            # must not go live through the service restart, before the reboot the
+            # rename needs, and the reboot must not cut the install short; so the
+            # reboot replaces the restart and comes after the attempt, whatever
+            # its outcome.
+            then_reboot = bottle.request.query.get("then") == "reboot" and not is_node
+            try:
+                old_commit, _ = ethoscope_updater.get_local_and_origin_commits()
+                ethoscope_updater.update_active_branch()
+                new_commit, _ = ethoscope_updater.get_local_and_origin_commits()
+            finally:
+                if then_reboot:
+                    _schedule_reboot()
 
             # Auto-restart services if the commit actually changed
-            if str(old_commit) != str(new_commit):
+            if not then_reboot and str(old_commit) != str(new_commit):
                 _schedule_restart()
 
             return {
                 "old_commit": get_commit_version(old_commit),
                 "new_commit": get_commit_version(new_commit),
+                "then": "reboot" if then_reboot else "restart",
             }
         if action == ACTION_RESTART_DAEMON:
             if is_node:
@@ -304,6 +381,7 @@ def device(action, id):
 
 
 @app.post("/device/<action>/<id>")
+@git_serialised
 def change_branch(action, id):
 
     if id != device_id:
@@ -339,6 +417,7 @@ def name():
 
 
 @app.get("/bare/<action>")
+@git_serialised
 def bare(action):
     try:
         assert_node(is_node)
@@ -370,11 +449,49 @@ def node_info():  # , device):
         return {"error": traceback.format_exc()}
 
 
+@git_serialised
+def judge_devices_locally(devices_map):
+    """
+    Re-decide `up_to_date` for every device from the node's own bare repository.
+
+    Devices used to be taken at their word, which fails in the one case that matters:
+    a device whose fetch refspec is broken compares its HEAD against a tracking ref
+    that never refreshes and so reports itself up to date indefinitely. It is then
+    never offered an update, and the update is the only thing that would repair it.
+
+    Its reported HEAD is trustworthy, and the node's bare repo is literally what the
+    device pulls from, so the node can settle the question without asking. Where the
+    node cannot decide -- an unknown branch, or a commit it has never seen -- the
+    device's own answer is left in place.
+    """
+    if bare_repo_updater is None:
+        return
+
+    device_paths = monitored_paths(for_node=False)
+
+    for device in devices_map.values():
+        branch = device.get("active_branch")
+        # local_commit is the device's HEAD as reported by check_update; version is the
+        # commit its running process started from, and is all we have when check_update
+        # could not answer at all.
+        reported = (device.get("local_commit") or device.get("version") or {}).get("id")
+        if not branch or not reported:
+            continue
+
+        up_to_date, tip = bare_repo_updater.is_current(reported, branch, device_paths)
+
+        if tip is not None:
+            device["origin_commit"] = get_commit_version(tip)
+        if up_to_date is not None:
+            device["up_to_date"] = up_to_date
+
+
 @app.get("/devices")
 def scan_subnet():
     try:
         assert_node(is_node)
         devices_map = generate_new_device_map()
+        judge_devices_locally(devices_map)
         return devices_map
 
     except Exception:
@@ -631,7 +748,7 @@ if __name__ == "__main__":
         action="store_true",
     )
 
-    (options, args) = parser.parse_args()
+    options, args = parser.parse_args()
 
     if not options.local_repo:
         raise Exception(

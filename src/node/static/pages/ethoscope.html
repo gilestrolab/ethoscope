@@ -13,8 +13,13 @@
             <span ng-if="device.underpowered == true" class="fa fa-bolt fa-3x" title="The PI is underpowered!" style="color: #ff9966;">
             </span>
 
-            <!-- NoIR Camera Icon -->
-            <span ng-if="machine_info.use_noir_tuning" class="fa fa-cloud-moon fa-3x" title="NoIR tuning enabled for IR pass-through filter" style="color: #9966ff;">
+            <!-- Camera tuning. NoIR tuning is always intended; the icon flags the
+                 case where the camera fell back to libcamera's default tuning,
+                 which silently changes auto-exposure behaviour (issue #222). -->
+            <span ng-if="machine_info.camera_tuning_loaded"
+                  class="fa fa-cloud-moon fa-3x"
+                  ng-attr-title="{{machine_info.camera_tuning_loaded === 'DEFAULT' ? 'WARNING: camera fell back to libcamera default tuning instead of the NoIR tuning for this sensor - auto-exposure is not comparable with correctly tuned devices' : 'NoIR tuning loaded: ' + machine_info.camera_tuning_loaded}}"
+                  ng-style="{'color': machine_info.camera_tuning_loaded === 'DEFAULT' ? '#d9534f' : '#9966ff'}">
             </span>
 
             <!-- Dynamic Hard Drive Icon -->
@@ -52,6 +57,12 @@
                   class="fa fa-lightbulb fa-3x"
                   title="Light daemon running, no schedule active"
                   style="color: #ccc; transform: scale(0.9);">
+            </span>
+            <!-- The LED can only switch fully on or off: SD image without PWM -->
+            <span ng-if="device.light_schedule.hardware && device.light_schedule.pwm === false"
+                  class="fa fa-exclamation-triangle fa-3x"
+                  title="This ethoscope's LED does not support PWM: update its SD card, or the LED cannot work as scheduled"
+                  style="color: #d9534f; transform: scale(0.9);">
             </span>
 
             <!-- Response Time Icon -->
@@ -97,8 +108,71 @@
                 <br>
                 <span class="fa fa-map-marker"></span> Location: {{device.experimental_info.current.location}}
                 <br>
+                <span ng-if="device.experimental_info.current.tracker.name"
+                      title="{{device.experimental_info.current.tracker.fallback}}">
+                    <span class="fa fa-crosshairs"></span> Tracking: {{trackerLabel(device.experimental_info.current.tracker.name)}}
+                    <span ng-if="device.experimental_info.current.tracker.fallback" class="text-muted">(DeepTube cannot track this setup)</span>
+                    <br>
+                </span>
+                <!-- Scheduled stop. Shown for tracking as well as recording since
+                     #226: an experiment that has to be stopped by hand is a trip to
+                     the lab. autostop_at is an absolute timestamp, so both the date
+                     and the time left can be shown, and the countdown follows the
+                     polling rather than being frozen at whatever was set at start. -->
+                <span ng-if="device.autostop_at" class="fa fa-hourglass-half"></span>
+                <span ng-if="device.autostop_at">
+                    Stopping automatically on {{ethoscope.start_date_time(device.autostop_at)}}
+                    (in {{ethoscope.remainingtime(device.autostop_at)}})
+                    <a href="" ng-click="ethoscope.open_autostop()" title="Change or cancel the automatic stop">change</a>
+                    <br>
+                </span>
                 <span ng-if="device.status == 'running'" class="fas fa-camera"></span> {{device.monitor_info.fps}} FPS
                 <br>
+                <!-- Camera dropouts ridden out during the run (weak power supply):
+                     the run continues with a gap, recorded in CAMERA_EVENTS. -->
+                <span ng-if="device.monitor_info.camera.recovering" style="color: #d9534f;">
+                    <span class="fa fa-exclamation-triangle"></span>
+                    Camera dropped out, reconnecting&hellip;<br>
+                </span>
+                <span ng-if="device.monitor_info.camera.dropouts > 0 && !device.monitor_info.camera.recovering" style="color: #f0ad4e;">
+                    <span class="fa fa-exclamation-triangle"></span>
+                    The camera dropped out {{device.monitor_info.camera.dropouts}} time{{device.monitor_info.camera.dropouts > 1 ? 's' : ''}}
+                    (last on {{ethoscope.start_date_time(device.monitor_info.camera.last_dropout)}}) and recovered; check this ethoscope's power supply.<br>
+                </span>
+                <!-- Acquisition quality, sampled once a minute during tracking.
+                     Every figure stays on screen - losing the numbers would lose
+                     information, and they are what a user reports when asking
+                     whether a machine is behaving. What changed is that the noise
+                     reading is now *interpreted*: it carries the colour and icon
+                     of its state, and names the state in words once it leaves the
+                     healthy range, so a bad value announces itself instead of
+                     needing a reader who knows what 0.99 means (#222).
+
+                     Thresholds, and the measured fleet values behind them, live
+                     in ethoscope.image_quality().
+
+                     Gated on the sample existing, not on any one field: jitter is
+                     null whenever no animal is detected, and gating on it used to
+                     hide the noise and focus readings that were being measured
+                     perfectly well. Each figure shows only when it has a value.
+
+                     image_quality() is called per binding rather than cached in
+                     ng-init: ng-init runs once when the scope is created, so a
+                     cached value would freeze at the first sample and never
+                     follow the polling. -->
+                <span ng-if="device.status == 'running' && device.monitor_info.diagnostics.t">
+                    <span class="fas fa-wave-square" title="Acquisition quality, sampled once a minute"></span>
+                    <span ng-style="{color: ethoscope.image_quality(device.monitor_info.diagnostics).colour}"
+                          title="{{ethoscope.image_quality(device.monitor_info.diagnostics).advice}} Single-frame noise estimate, in grey levels. Set by analogue gain; runs about 1.3x higher in the dark phase than in the light.">
+                        <span ng-class="ethoscope.image_quality(device.monitor_info.diagnostics).icon"></span>
+                        Noise: {{device.monitor_info.diagnostics.frame_noise | number:3}}
+                        <strong ng-if="ethoscope.image_quality(device.monitor_info.diagnostics).level != 'ok'">({{ethoscope.image_quality(device.monitor_info.diagnostics).label}})</strong>
+                    </span>
+                    <span ng-if="device.monitor_info.diagnostics.sharpness !== null" title="Variance of the Laplacian: high-frequency content. Rises with gain. Not yet calibrated - see tasks/unsolved.md.">| focus: {{device.monitor_info.diagnostics.sharpness | number:0}}</span>
+                    <span ng-if="device.monitor_info.diagnostics.jitter !== null" title="Noise floor of the movement signal, as a fraction of ROI width. Lower is better. Not yet calibrated - see tasks/unsolved.md.">| jitter: {{device.monitor_info.diagnostics.jitter | number:5}} <span style="color: #6c757d;">({{device.monitor_info.diagnostics.n_rois_sampled}} ROIs)</span></span>
+                    <span ng-if="device.monitor_info.diagnostics.cpu_temp !== null" title="Core temperature. Sensor dark current roughly doubles every 6-8 C.">| {{device.monitor_info.diagnostics.cpu_temp | number:1}} &#8451;</span>
+                    <br>
+                </span>
                 <span ng-if="device.CPU_temp > 70" class="fas fa-temperature-high"></span>
                 <span ng-if="device.CPU_temp <= 70" class="fas fa-temperature-low"></span> CPU temperature: {{device.CPU_temp}} &#8451
             </p>
@@ -111,12 +185,16 @@
             <p><span class="fa fa-clock"></span> Recording video since {{ethoscope.start_date_time(device.time)}}
                 (i.e. {{ethoscope.elapsedtime(device.time)}} ago)
                 <br>
-                <span ng-if="device.autostop" class="fa fa-hourglass"></span>
-                <span ng-if="device.autostop">
-                    Automatically stopping. The video will last
-                    {{device.autostop.split(':')[0]}} days,
-                    {{device.autostop.split(':')[1]}} hours, and
-                    {{device.autostop.split(':')[2]}} minutes
+                <!-- Scheduled stop. Shown for tracking as well as recording since
+                     #226: an experiment that has to be stopped by hand is a trip to
+                     the lab. autostop_at is an absolute timestamp, so both the date
+                     and the time left can be shown, and the countdown follows the
+                     polling rather than being frozen at whatever was set at start. -->
+                <span ng-if="device.autostop_at" class="fa fa-hourglass-half"></span>
+                <span ng-if="device.autostop_at">
+                    Stopping automatically on {{ethoscope.start_date_time(device.autostop_at)}}
+                    (in {{ethoscope.remainingtime(device.autostop_at)}})
+                    <a href="" ng-click="ethoscope.open_autostop()" title="Change or cancel the automatic stop">change</a>
                     <br>
                 </span>
                 <span class="fa fa-user"></span> User: {{device.experimental_info.current.name || 'not specified'}}
@@ -252,6 +330,12 @@
 
         </div>
     </div>
+</div>
+
+<!-- LED without PWM - Prominently displayed above buttons -->
+<div class="alert alert-danger" ng-if="device.light_schedule.hardware && device.light_schedule.pwm === false" style="margin: 20px auto; max-width: 640px;">
+    <h4><span class="fa fa-exclamation-triangle"></span> The LED does not support PWM</h4>
+    <p><strong>Update this ethoscope's SD card, or the LED cannot function.</strong> Its SD card image has no PWM support, so the LED cannot be dimmed: it only switches fully on at 50% brightness or more, and any light schedule set below 50% leaves it dark.</p>
 </div>
 
 <!-- Camera Hardware Warning - Prominently displayed above buttons -->
@@ -471,6 +555,12 @@
     <div ng-if="device.status == 'stopping'">
         <p>Stopping tracking...</p>
     </div>
+    <div ng-if="device.status == 'rebooting'">
+        <p><span class="fa fa-power-off"></span> Rebooting at the node's request; it will be back shortly.</p>
+    </div>
+    <div ng-if="device.status == 'shutdown'">
+        <p><span class="fa fa-power-off"></span> Shut down from the node. It reappears when it is switched on again.</p>
+    </div>
 
     <div ng-if="device.status != 'not_in_use'">
 
@@ -495,7 +585,6 @@
             <ul class="dd-menu">
                 <li ng-class="{'disabled':!isActive || (machine_info.camera && machine_info.camera.indexOf('No camera hardware detected') === 0)}" data-toggle="{{isActive && machine_info.camera && machine_info.camera.indexOf('No camera hardware detected') !== 0 ? 'modal' : ''}}" data-target="#recordModal" title="{{machine_info.camera && machine_info.camera.indexOf('No camera hardware detected') === 0 ? 'Camera hardware required for video recording' : ''}}">Record Video</li>
                 <li ng-class="{'disabled':!can_stream || !isActive || (machine_info.camera && machine_info.camera.indexOf('No camera hardware detected') === 0)}" ng-click="!can_stream || !isActive || (machine_info.camera && machine_info.camera.indexOf('No camera hardware detected') === 0) || ethoscope.stream()" title="{{machine_info.camera && machine_info.camera.indexOf('No camera hardware detected') === 0 ? 'Camera hardware required for video streaming' : ''}}">Start Streaming</li>
-                <li ng-class="{'disabled':!machine_info.isExperimental}" ng-click="ethoscope.convertvideos()" style="{{machine_info.isExperimental ? '' :'display:none'}}">Convert Videos</li>
             </ul>
         </label>
 
@@ -508,8 +597,7 @@
             <ul class="dd-menu">
                 <li ng-click="ethoscope.log()">Info and Logs</li>
                 <li data-toggle="modal" data-target="#changeInfo">Settings</li>
-                <li data-toggle="modal" data-target="#backupProgress" ng-click="ethoscope.backup()">Backup</li>
-                <li data-toggle="modal" data-target="#SQLdumpProgress" ng-click="ethoscope.SQLdump()">SQL dump</li>
+                <li data-toggle="modal" data-target="#freeSpaceModal" ng-click="ethoscope.loadStorage()">Free up space</li>
                 <li ng-class="{'disabled':!machine_info.Module.Connected}" data-toggle="modal" data-target="#ModuleTest">Module Info</li>
             </ul>
         </label>
@@ -528,9 +616,29 @@
             </ul>
         </label>
 
-        <!-- Stop Buttons / visible only when device is active -->
+        <!-- Stop Buttons / visible only when device is active.
+
+             The Stop button carries a small toggle that opens the stopping
+             options, the automatic stop among them. It used to be advertised as a
+             line of running text under the experiment details ("No automatic stop
+             set - schedule one"), which put a permanent notice on screen for the
+             common case of not wanting one. Hanging it off the button keeps it
+             where a user goes to stop a run, and costs nothing when unused. -->
         <div class="stop-button">
-            <button class="btn btn-danger" ng-if="device.status == 'running' || device.status == 'recording' || device.status == 'streaming'" data-toggle="modal" data-target="#stopTrackingModal">Stop</button>
+            <span class="stop-group" ng-if="device.status == 'running' || device.status == 'recording' || device.status == 'streaming'">
+                <button class="btn btn-danger stop-main" data-toggle="modal" data-target="#stopTrackingModal">Stop</button>
+                <!-- Same checkbox-driven dropdown as the Track/Video/Options buttons:
+                     the menu sits inside the label, so picking an item unticks the
+                     box and closes the menu. -->
+                <label class="dropdown stop-more">
+                    <div class="btn btn-danger stop-caret" title="Stopping options"><span class="fa fa-caret-down"></span></div>
+                    <input type="checkbox" class="dd-input" id="stop-drop">
+                    <ul class="dd-menu dd-menu-right">
+                        <li ng-click="ethoscope.open_autostop()">{{device.autostop_at ? 'Change the scheduled stop' : 'Schedule a stop'}}</li>
+                        <li ng-if="device.autostop_at" ng-click="ethoscope.set_autostop(null)">Cancel the scheduled stop</li>
+                    </ul>
+                </label>
+            </span>
             <button class="btn btn-info disable" ng-if="device.status == 'stopping'" ng-click="ethoscope.alert('Please wait, system is stopping')">Stopping</button>
             <button class="btn btn-danger disable" ng-if="device.status == 'initialising'" ng-click="ethoscope.alert('Please wait, system is starting')">Starting</button>
         </div>
@@ -662,29 +770,6 @@
                         </ul>
                     </div>
 
-                    <!-- Test button -->
-                    <div ng-if="module_info.interface.test_button" style="margin-top: 15px; padding: 10px; background-color: #f0f7ff; border-radius: 4px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                            <div>
-                                <strong>{{module_info.interface.test_button.title}}</strong>
-                                <p style="margin: 5px 0 0; font-size: 13px; color: #6c757d;">{{module_info.interface.test_button.description}}</p>
-                            </div>
-                            <button class="btn btn-sm btn-info"
-                                    ng-click="ethoscope.testModule()"
-                                    ng-disabled="module_testing">
-                                <i class="fa fa-play" ng-if="!module_testing"></i>
-                                <i class="fa fa-spinner fa-spin" ng-if="module_testing"></i>
-                                {{module_testing ? 'Testing...' : 'Run Test'}}
-                            </button>
-                        </div>
-                        <div ng-if="module_test_result" style="margin-top: 8px; font-size: 13px;"
-                             ng-class="{'text-success': module_test_result === 'success', 'text-danger': module_test_result === 'failed'}">
-                            <i class="fa fa-check-circle" ng-if="module_test_result === 'success'"></i>
-                            <i class="fa fa-exclamation-circle" ng-if="module_test_result === 'failed'"></i>
-                            Test {{module_test_result}}
-                        </div>
-                    </div>
-
                     <!-- Firmware Update Section (only shown when arduino-cli is available on device) -->
                     <div ng-if="firmware_status.arduino_cli_available" style="margin-top: 20px; padding: 12px; border: 1px solid #dee2e6; border-radius: 4px;">
                         <h6 style="font-weight: 600; margin-bottom: 10px;">
@@ -740,118 +825,176 @@
 
                 <!-- Fallback when module info not available -->
                 <div ng-if="!module_info.module">
-                    <p ng-if="machine_info.Module.Connected"><i class="fa fa-spinner fa-spin"></i> Fetching module information...</p>
+                    <p ng-if="machine_info.Module.Connected && !module_info.Error"><i class="fa fa-spinner fa-spin"></i> Fetching module information...</p>
+                    <p ng-if="machine_info.Module.Connected && module_info.Error" style="color: #6c757d;">
+                        {{module_info.Error}} This module does not describe itself, so no details can be shown &mdash; you can still run the test below.
+                    </p>
                     <p ng-if="!machine_info.Module.Connected" class="text-danger">No hardware module detected.</p>
                 </div>
 
-            </div>
-            <div class="modal-footer">
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- Modal SQLdump -->
-<div class="modal fade" id="SQLdumpProgress" tabindex="-1" role="dialog" aria-labelledby="SQLdumpProgressLabel" aria-hidden="true">
-    <div class="modal-dialog">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h4 class="modal-title" id="myModalLabel">Backup progress</h4>
-                <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
-            </div>
-            <div class="modal-body">
-
-                <br>
-                <p>Asking {{device.name}} to perform a SQLdump: {{ SQLdumpStatus }}</p>
-                <p ng-if="SQLdumpStatus == 'Finished'">The latest SQL dump was made {{ SQLdumpStarted }} minutes ago.</p>
-                <p ng-if="SQLdumpStatus == 'Dumping'">Wait till the process is finished and do not close this window</p>
-            </div>
-            <div class="modal-footer">
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- Modal Backup -->
-<div class="modal fade" id="backupProgress" tabindex="-1" role="dialog" aria-labelledby="backupProgressLabel" aria-hidden="true">
-    <div class="modal-dialog">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h4 class="modal-title"><span class="fa fa-database"></span> Backup {{device.name}}</h4>
-                <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
-            </div>
-            <div class="modal-body">
-                <!-- Configuration (before backup starts) -->
-                <div ng-if="!backupInProgress && !backupComplete && !backupError">
-                    <!-- Backup type indicator -->
-                    <div class="alert" ng-class="{'alert-info': backupConfig.type === 'rsync',
-                                                   'alert-warning': backupConfig.type === 'mysql',
-                                                   'alert-danger': backupConfig.type === 'none'}">
-                        <strong>Backup Type:</strong>
-                        <span ng-if="backupConfig.type === 'mysql'"><span class="fa fa-server"></span> MySQL/MariaDB</span>
-                        <span ng-if="backupConfig.type === 'rsync'"><span class="fa fa-file"></span> SQLite (rsync)</span>
-                        <span ng-if="backupConfig.type === 'none'"><span class="fa fa-exclamation-triangle"></span> No databases available</span>
-                        <span ng-if="backupConfig.loading"><span class="fa fa-spinner fa-spin"></span> Detecting...</span>
-                    </div>
-
-                    <!-- Checkboxes for rsync devices -->
-                    <div ng-if="backupConfig.type === 'rsync'" style="padding: 15px; background: #f8f9fa; border-radius: 4px; margin: 15px 0;">
-                        <h5>Select what to backup:</h5>
-                        <div class="form-check" style="padding: 8px 0;">
-                            <input type="checkbox" class="form-check-input" id="backupDatabases" ng-model="backupConfig.backupDatabases">
-                            <label class="form-check-label" for="backupDatabases">
-                                <span class="fa fa-database"></span> Databases (SQLite)
-                            </label>
+                <!-- Test button. Deliberately outside the identity block above: a module
+                     that does not describe itself over serial still accepts the test
+                     command, and being able to test the coupling on the spot with tubes
+                     and flies loaded matters more than having a descriptor (issue #223). -->
+                <div ng-if="getModuleTestButton()" style="margin-top: 15px; padding: 10px; background-color: #f0f7ff; border-radius: 4px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <div>
+                            <strong>{{getModuleTestButton().title}}</strong>
+                            <p style="margin: 5px 0 0; font-size: 13px; color: #6c757d;">{{getModuleTestButton().description}}</p>
                         </div>
-                        <div class="form-check" style="padding: 8px 0;">
-                            <input type="checkbox" class="form-check-input" id="backupVideos" ng-model="backupConfig.backupVideos">
-                            <label class="form-check-label" for="backupVideos">
-                                <span class="fa fa-video-camera"></span> Videos (h264)
-                            </label>
-                        </div>
-                    </div>
-
-                    <!-- MySQL info -->
-                    <div ng-if="backupConfig.type === 'mysql'" style="padding: 15px;">
-                        <p><span class="fa fa-info-circle"></span> MySQL databases will be backed up to SQLite format.</p>
-                        <p class="text-muted"><small>Video backup not available for MySQL devices.</small></p>
-                    </div>
-
-                    <!-- Start button -->
-                    <div class="text-center" style="margin-top: 20px;">
-                        <button type="button" class="btn btn-primary" ng-click="ethoscope.startBackup()"
-                                ng-disabled="backupConfig.type === 'none' || backupConfig.loading ||
-                                           (backupConfig.type === 'rsync' && !backupConfig.backupDatabases && !backupConfig.backupVideos)">
-                            <span class="fa fa-play"></span> Start Backup
+                        <button class="btn btn-sm btn-info"
+                                ng-click="ethoscope.testModule()"
+                                ng-disabled="module_testing">
+                            <i class="fa fa-play" ng-if="!module_testing"></i>
+                            <i class="fa fa-spinner fa-spin" ng-if="module_testing"></i>
+                            {{module_testing ? 'Testing...' : 'Run Test'}}
                         </button>
                     </div>
+                    <div ng-if="module_test_result" style="margin-top: 8px; font-size: 13px;"
+                         ng-class="{'text-success': module_test_result === 'success', 'text-danger': module_test_result === 'failed'}">
+                        <i class="fa fa-check-circle" ng-if="module_test_result === 'success'"></i>
+                        <i class="fa fa-exclamation-circle" ng-if="module_test_result === 'failed'"></i>
+                        Test {{module_test_result}}
+                    </div>
                 </div>
 
-                <!-- Progress (during backup) -->
-                <div ng-if="backupInProgress">
-                    <div class="ProgressBarContainer" style="width: 100%; background-color: grey; border-radius: 4px;">
-                        <div class="ProgressBar" style="width: {{backupProgress.percent || 0}}%; height: 30px; background-color: #4CAF50;
-                                    text-align: center; line-height: 30px; color: white; border-radius: 4px;">
-                            {{backupProgress.percent || 0}}%
+            </div>
+            <div class="modal-footer">
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal Free up space -->
+<div class="modal fade" id="freeSpaceModal" tabindex="-1" role="dialog" aria-labelledby="freeSpaceModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h4 class="modal-title" id="freeSpaceModalLabel"><span class="fa-solid fa-hard-drive"></span> Free up space on {{device.name}}</h4>
+                <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="modal-body">
+
+                <!-- Disk usage, shown as soon as we know it -->
+                <div ng-if="storage.disk['Use%']" style="margin-bottom: 15px;">
+                    <div class="ProgressBarContainer" style="width: 100%; background-color: #ddd; border-radius: 4px;">
+                        <div class="ProgressBar" ng-style="{width: storageUsedPercent() + '%'}"
+                             ng-class="{'bg-danger': storageUsedPercent() >= 80, 'bg-warning': storageUsedPercent() >= 60 && storageUsedPercent() < 80, 'bg-success': storageUsedPercent() < 60}"
+                             style="height: 24px; line-height: 24px; text-align: center; color: white; border-radius: 4px;">
+                            {{storage.disk['Use%']}}
                         </div>
                     </div>
-                    <p style="margin-top: 15px;"><span class="fa fa-spinner fa-spin"></span> {{backupProgress.message || 'Backing up...'}}</p>
+                    <small class="text-muted">{{storage.disk.Used}} used of {{storage.disk.Size}}, {{storage.disk.Avail}} free.</small>
                 </div>
 
-                <!-- Completion -->
-                <div ng-if="backupComplete" class="alert alert-success" style="margin-top: 15px;">
-                    <span class="fa fa-check-circle"></span> Backup completed successfully!
+                <!-- Loading -->
+                <div ng-if="storage.step == 'loading'" class="text-center" style="padding: 20px;">
+                    <span class="fa fa-spinner fa-spin"></span> Reading the data stored on this ethoscope and checking it against the node's backups&hellip;
                 </div>
 
                 <!-- Error -->
-                <div ng-if="backupError" class="alert alert-danger" style="margin-top: 15px;">
-                    <span class="fa fa-exclamation-circle"></span> {{backupError}}
+                <div ng-if="storage.step == 'error'" class="alert alert-danger">
+                    <span class="fa fa-exclamation-circle"></span> {{storage.error}}
+                </div>
+
+                <!-- Run list -->
+                <div ng-if="storage.step == 'list'">
+                    <p ng-if="!storage.runs.length" class="text-muted">This ethoscope holds no experiment data.</p>
+
+                    <div ng-if="storage.runs.length">
+                        <p>
+                            {{storage.totals.backed_up_runs}} of {{storage.runs.length}} experiments are backed up on the node
+                            and can be deleted, freeing {{storageHuman(storage.totals.reclaimable_bytes)}}.
+                            Only backed-up experiments can be selected.
+                        </p>
+                        <p>
+                            <button type="button" class="btn btn-sm btn-secondary" ng-click="storageToggleAll(true)">Select all backed-up</button>
+                            <button type="button" class="btn btn-sm btn-secondary" ng-click="storageToggleAll(false)">Clear selection</button>
+                        </p>
+
+                        <div style="max-height: 320px; overflow-y: auto; overflow-x: auto;">
+                            <table class="table table-sm table-striped">
+                                <thead>
+                                    <tr>
+                                        <th></th>
+                                        <th>Experiment</th>
+                                        <th>Type</th>
+                                        <th>Size</th>
+                                        <th>Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr ng-repeat="run in storage.runs">
+                                        <td>
+                                            <input type="checkbox" ng-model="storage.selected[run.path]" ng-disabled="!run.backed_up">
+                                        </td>
+                                        <td>{{run.date}}</td>
+                                        <td>
+                                            <span class="fa fa-database" ng-if="run.kind == 'results'" title="Tracking data"></span>
+                                            <span class="fa fa-video-camera" ng-if="run.kind == 'videos'" title="Video"></span>
+                                        </td>
+                                        <td>{{storageHuman(run.size_bytes)}}</td>
+                                        <td>
+                                            <span ng-if="run.backed_up && !run.pruned_on_node" class="text-success"><span class="fa fa-check"></span> Backed up</span>
+                                            <span ng-if="run.pruned_on_node" class="text-warning" title="The node deleted its copy on purpose; this is the last copy unless archived elsewhere"><span class="fa fa-archive"></span> {{run.reason}}</span>
+                                            <span ng-if="!run.backed_up" class="text-muted" title="{{run.missing.join(', ')}}">{{run.reason}}</span>
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <p ng-if="storage.other.files" class="text-muted">
+                            <small>{{storage.other.files}} other file(s) ({{storageHuman(storage.other.size_bytes)}}) sit outside the experiment folders and are left alone.</small>
+                        </p>
+                    </div>
+                </div>
+
+                <!-- Confirmation -->
+                <div ng-if="storage.step == 'confirm'">
+                    <div class="alert alert-warning">
+                        <span class="fa fa-exclamation-triangle"></span>
+                        Delete {{storageSelectedCount()}} experiment(s) from {{device.name}}, freeing {{storageSelectedSize()}}?
+                        <span ng-if="!storageSelectedPruned()">The data stays on the node; this only removes the copies on the ethoscope.</span>
+                    </div>
+                    <div ng-if="storageSelectedPruned()" class="alert alert-danger">
+                        <span class="fa fa-exclamation-circle"></span>
+                        {{storageSelectedPruned()}} of these were deleted from the node already:
+                        this removes the last copy, unless it is archived elsewhere.
+                    </div>
+                </div>
+
+                <!-- Working -->
+                <div ng-if="storage.step == 'working'" class="text-center" style="padding: 20px;">
+                    <span class="fa fa-spinner fa-spin"></span> Deleting&hellip; do not close this window.
+                </div>
+
+                <!-- Result -->
+                <div ng-if="storage.step == 'done'">
+                    <div class="alert alert-success">
+                        <span class="fa fa-check-circle"></span>
+                        Deleted {{storage.result.deleted.length}} experiment(s) and freed {{storageHuman(storage.result.freed_bytes)}}.
+                    </div>
+                    <div ng-if="storage.result.skipped.length" class="alert alert-warning">
+                        <p>Left in place:</p>
+                        <ul>
+                            <li ng-repeat="item in storage.result.skipped">{{item.path}} &mdash; {{item.reason}}</li>
+                        </ul>
+                    </div>
                 </div>
 
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-dismiss="modal">
-                    {{backupComplete || backupError ? 'Close' : 'Cancel'}}
+                    {{storage.step == 'done' || storage.step == 'error' ? 'Close' : 'Cancel'}}
+                </button>
+                <button type="button" class="btn btn-danger" ng-if="storage.step == 'list'"
+                        ng-disabled="!storageSelectedCount()" ng-click="storage.step = 'confirm'">
+                    <span class="fa fa-trash"></span> Delete selected
+                </button>
+                <button type="button" class="btn btn-secondary" ng-if="storage.step == 'confirm'" ng-click="storage.step = 'list'">Back</button>
+                <button type="button" class="btn btn-danger" ng-if="storage.step == 'confirm'" ng-click="ethoscope.purgeStorage()">
+                    <span class="fa fa-trash"></span> Yes, delete
                 </button>
             </div>
         </div>
@@ -926,6 +1069,10 @@
                 <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
             </div>
             <div class="modal-body">
+                <div class="alert alert-danger" ng-if="device.light_schedule.hardware && device.light_schedule.pwm === false">
+                    <span class="fa fa-exclamation-triangle"></span>
+                    <strong>The LED does not support PWM.</strong> Update this ethoscope's SD card, or the LED cannot function: it only switches fully on at 50% brightness or more, and any light schedule set below 50% leaves it dark.
+                </div>
                 <form name="trackingoptionsform" class="input">
                     <div id="user_options" ng-repeat="(name, option) in user_options.tracking"
                          ng-if="name != 'result_writer' || !hideResultWriterSection">
@@ -964,6 +1111,7 @@
                                             <i class="fa fa-cog"></i> Configuration:
                                         </h6>
                                         <div ng-repeat="arg in getInteractorOptionByName(stimulator.name).arguments" ng-if="isArgumentVisible(arg, stimulator.arguments)" class="form-group" style="margin-bottom: 15px;">
+                                            <div ng-if="isSectionStart(arg, $index, getInteractorOptionByName(stimulator.name).arguments, stimulator.arguments)" class="config-section-heading">{{arg.section}}</div>
                                             <label ng-if="arg.type != 'boolean' && arg.type != 'date_range' && arg.type != 'select'" style="font-size: 14px; margin-bottom: 5px; font-weight: 500;">{{arg.description}}</label>
 
                                             <!-- Select type (for trigger_type, action_type dropdowns) -->
@@ -999,9 +1147,15 @@
                                                     <option ng-repeat="opt in group.options" value="{{opt.value}}">{{opt.text}}</option>
                                                 </optgroup>
                                             </select>
-                                            <div ng-if="arg.type == 'boolean'" class="form-check" style="margin-top: 5px;">
-                                                <input type="checkbox" class="form-check-input" ng-model="stimulator.arguments[arg.name]" id="stim-{{$parent.$index}}-{{arg.name}}" style="transform: scale(1.2); margin-right: 8px;">
-                                                <label class="form-check-label" for="stim-{{$parent.$index}}-{{arg.name}}" style="font-size: 14px;">{{arg.description}}</label>
+                                            <!-- Toggle, matching the Machine Information modal. A `transform: scale()`d
+                                                 checkbox does not resize its layout box, and Bootstrap's .form-check-input
+                                                 is absolutely positioned into the row's left padding, so the scaled box
+                                                 overhangs its own footprint and lands on top of the label text. -->
+                                            <div ng-if="arg.type == 'boolean'" style="display: flex; align-items: center; justify-content: space-between; margin-top: 5px;">
+                                                <label for="stim-{{$parent.$index}}-{{arg.name}}" class="switchlabel" style="margin: 0; flex: 1; font-size: 14px;">{{arg.description}}</label>
+                                                <label class="switch" style="margin: 0;">
+                                                    <input type="checkbox" id="stim-{{$parent.$index}}-{{arg.name}}" ng-model="stimulator.arguments[arg.name]"><span class="slider"></span>
+                                                </label>
                                             </div>
 
                                             <div ng-if="arg.type == 'date_range' && stimulator.arguments" class="form-group" style="margin-bottom: 15px;">
@@ -1039,79 +1193,10 @@
                                         {{opt.overview}}
                                     </div>
                                     <ul ng-if="selected_options.tracking[name]['name']==opt.name">
-                                        <li ng-repeat="arg in opt.arguments" ng-if="isArgumentVisible(arg, selected_options.tracking[name]['arguments'])">
-                                            <label ng-if="arg.type != 'boolean' && arg.type != 'date_range' && arg.type != 'select'" for="input-{{arg.name}}" ng-hide="arg.hidden">{{arg.description}}</label>
-
-                                            <!-- Select type (for ComposedStimulator trigger/action dropdowns) -->
-                                            <div ng-if="arg.type == 'select'" style="margin-bottom: 10px;">
-                                                <label for="input-{{arg.name}}" style="font-weight: 600; color: #337ab7;">{{arg.description}}</label>
-                                                <select id="input-{{arg.name}}" name={{arg.name}} class="form-control" ng-model="selected_options.tracking[name]['arguments'][arg.name]" style="font-weight: 500;">
-                                                    <option ng-repeat="opt in getFilteredActionOptions(arg)" value="{{opt.value}}">{{opt.label}}</option>
-                                                </select>
-                                            </div>
-
-                                            <select ng-if="arg.type == 'filepath'" id="input-{{arg.name}}" name={{arg.name}} ng-model="selected_options.tracking[name]['arguments'][arg.name]">
-                                                <option value="">Available Movies</option>
-                                                <option ng-repeat="entry in videofiles" value="{{entry.fullpath}}">{{entry.filename | limitTo: 40}}{{entry.filename.length < 40 ? '' : '...'}}</option>
-                                            </select>
-                                            <input ng-if="arg.type == 'number'" id="input-{{arg.name}}" type=number name={{arg.name}} min={{arg.min}} max={{arg.max}} step={{arg.step}} ng-model="selected_options.tracking[name]['arguments'][arg.name]">
-                                            <input ng-if="(arg.type == 'str' && arg.asknode == undefined && arg.options == undefined)" id="input-{{arg.name}}" type=text name={{arg.name}} ng-model="selected_options.tracking[name]['arguments'][arg.name]">
-                                            <select ng-if="(arg.type == 'str' && arg.asknode != undefined)" id="input-{{arg.name}}" ng-hide="arg.hidden" name={{arg.name}} ng-model="selected_options.tracking[name]['arguments'][arg.name]" ng-required="{{arg.required == 'required'}}">
-                                                <option value="">-- choose {{arg.name}}{{arg.required == 'required' ? ' *' : ''}} --</option>
-                                                <option ng-repeat="entry in node[arg.asknode] | toArray | orderBy: 'name' " ng-if="entry.active" value="{{entry.name}}">{{entry.name}}</option>
-                                                <option ng-if="!(node[arg.asknode] | toArray).length" value="" disabled>No {{arg.name}} available</option>
-                                            </select>
-                                            <div ng-if="(arg.type == 'str' && arg.asknode != undefined && arg.required == 'required')" class="text-danger" ng-show="trackingoptionsform[arg.name].$invalid && trackingoptionsform[arg.name].$touched">
-                                                <small>{{arg.name}} is required</small>
-                                            </div>
-                                            <div ng-if="(arg.type == 'str' && arg.asknode != undefined && arg.name == 'database_to_append')" class="text-info" ng-show="!(node[arg.asknode] | toArray).length">
-                                                <small><i class="fa fa-info-circle"></i> No databases found for appending. Previous experiments may not be available or cached data may be loading.</small>
-                                                <br>
-                                                <small>
-                                                    <span ng-if="database_status.loading"><i class="fa fa-spinner fa-spin"></i> {{getDatabaseStatusMessage()}}</span>
-                                                    <span ng-if="!database_status.loading">{{getDatabaseStatusMessage()}}</span>
-                                                    <button ng-if="!database_status.loading" type="button" class="btn btn-xs btn-default" ng-click="refreshDatabaseStatus()" style="margin-left: 5px;">
-                                                        <i class="fa fa-refresh"></i> Refresh
-                                                    </button>
-                                                </small>
-                                            </div>
-                                            <select ng-if="(arg.type == 'str' && arg.options != undefined)" id="input-{{arg.name}}" name={{arg.name}} ng-model="selected_options.tracking[name]['arguments'][arg.name]">
-                                                <option value="">-- choose {{arg.name}} --</option>
-                                                <option ng-repeat="option in arg.options" value="{{option}}">{{option}}</option>
-                                            </select>
-                                            <select ng-if="arg.type == 'dropdown' && !arg.groups" id="input-{{arg.name}}" name={{arg.name}} ng-model="selected_options.tracking[name]['arguments'][arg.name]">
-                                                <option value="">-- choose {{arg.description}} --</option>
-                                                <option ng-repeat="opt in arg.options" value="{{opt.value}}">{{opt.text}}</option>
-                                            </select>
-                                            <select ng-if="arg.type == 'dropdown' && arg.groups" id="input-{{arg.name}}" name={{arg.name}} ng-model="selected_options.tracking[name]['arguments'][arg.name]">
-                                                <option value="">-- choose {{arg.description}} --</option>
-                                                <optgroup ng-repeat="group in arg.groups" label="{{group.label}}">
-                                                    <option ng-repeat="opt in group.options" value="{{opt.value}}">{{opt.text}}</option>
-                                                </optgroup>
-                                            </select>
-                                            <div ng-if="arg.type == 'boolean'"><label for="input-{{arg.name}}"><input style="transform: scale(1.5); margin: 3px; margin-right: 10px;" id="input-{{arg.name}}" type="checkbox" name={{arg.name}} ng-model="selected_options.tracking[name]['arguments'][arg.name]">{{arg.description}}</label></div>
-
-                                            <div ng-if="arg.type == 'date_range'" class="form-group">
-                                                <label for="input-{{arg.name}}">{{arg.description}}</label>
-                                                <div class="input-group" style="margin-top: 5px;">
-                                                    <input ng-if="arg.type == 'date_range'" date-range-picker class="form-control date-picker" name={{arg.name}} id="input-drp-{{arg.name}}" type="text" ng-model="selected_options.tracking[name]['arguments'][arg.name]" placeholder="Click to select start and end date/time" style="background-color: #f9f9f9; cursor: pointer; font-weight: 500;" options="dateRangeOptions">
-                                                    <div class="input-group-append">
-                                                        <span class="input-group-text" style="background-color: #337ab7; color: white; cursor: pointer;">
-                                                            <i class="fa fa-clock"></i>
-                                                        </span>
-                                                    </div>
-                                                </div>
-                                                <small class="form-text text-muted" style="margin-top: 3px;">
-                                                    Click to select start and end date/time when stimulator should be active
-                                                </small>
-                                            </div>
-
-                                            <div ng-if="arg.type == 'datetime'" class="input-group">
-                                                <input ng-if="arg.type == 'datetime'" date-range-picker class="form-control date-picker" name={{arg.name}} id="input-{{arg.name}}" type=text ng-model="selected_options.tracking[name]['arguments'][arg.name]" options="{singleDatePicker: true, timePicker: true, timePicker24Hour : true, timePickerIncrement: 30, drops: up , autoApply : true , autoUpdateInput : true, locale: { format: 'YYYY-MM-DD HH:mm:ss' }}">
-                                                <div class="input-group-append">
-                                                    <span class="input-group-text"><i class="fa fa-calendar"></i></span>
-                                                </div>
-                                            </div>
+                                        <li ng-repeat="arg in opt.arguments" ng-if="isArgumentVisible(arg, selected_options.tracking[name]['arguments'])"
+                                            ng-class="{'arg-inline': arg.inline}"
+                                            ng-init="argModel = selected_options.tracking[name]['arguments']; argSiblings = opt.arguments; argForm = 'trackingoptionsform'">
+                                            <div ng-include="'/static/pages/partials/option-argument.html'"></div>
                                         </li>
                                     </ul>
                                 </li>
@@ -1173,26 +1258,11 @@
                                         <input ng-if="arg.type == 'str'" id="input-{{arg.name}}" type=text name={{arg.name}} ng-model="selected_options.update_machine[name]['arguments'][arg.name]">
 
 
-                                        <div ng-if="arg.type == 'boolean' && arg.name != 'expand_rootfs'" style="display: flex; align-items: center; justify-content: space-between;">
+                                        <div ng-if="arg.type == 'boolean'" style="display: flex; align-items: center; justify-content: space-between;">
                                             <label for="input-{{arg.name}}" class="switchlabel" style="margin: 0; flex: 1;">{{arg.description}} <i ng-if="arg.requires_reboot" class="fa fa-refresh" style="color: #ff6b35; margin-left: 5px;" title="Requires reboot to take effect"></i></label>
                                             <label class="switch" style="margin: 0;">
                                                 <input id="input-{{arg.name}}" type="checkbox" name={{arg.name}} ng-model="selected_options.update_machine[name]['arguments'][arg.name]"><span class="slider"></span>
                                             </label>
-                                        </div>
-
-                                        <!-- Special handling for expand_rootfs checkbox -->
-                                        <div ng-if="arg.name == 'expand_rootfs'">
-                                            <div style="display: flex; align-items: center; justify-content: space-between;">
-                                                <label for="input-{{arg.name}}" class="switchlabel" style="margin: 0; flex: 1;">{{arg.description}}</label>
-                                                <label class="switch" style="margin: 0;">
-                                                    <input id="input-{{arg.name}}" type="checkbox" name={{arg.name}} ng-model="selected_options.update_machine[name]['arguments'][arg.name]">
-                                                    <span class="slider"></span>
-                                                </label>
-                                            </div>
-                                            <div class="alert alert-warning" style="margin-top: 10px; font-size: 12px; padding: 8px;">
-                                                <i class="fa fa-exclamation-triangle"></i>
-                                                <strong>Warning:</strong> Expands filesystem to use full SD card space. Reboot required.
-                                            </div>
                                         </div>
                                     </li>
                                 </ul>
@@ -1204,7 +1274,7 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-dismiss="modal" ng-if="device.status == 'stopped'">Cancel</button>
-                <button type="button" class="btn btn-primary" ng-if="device.status == 'stopped'" ng-click="ethoscope.update_machine(selected_options.update_machine)" data-toggle="modal">Update</button>
+                <button type="button" class="btn btn-primary" ng-if="device.status == 'stopped'" ng-click="ethoscope.update_machine(selected_options.update_machine)" data-toggle="modal">{{ ethoscope.machine_update_needs_reboot(selected_options.update_machine) ? 'Update and Reboot' : 'Update' }}</button>
             </div>
         </div>
     </div>
@@ -1235,44 +1305,11 @@
                                     {{opt.overview}}
                                 </div>
                                 <ul ng-if="selected_options.recording[name]['name']==opt.name">
-                                    <li ng-repeat="arg in opt.arguments">
-                                        <label ng-if="arg.type != 'date_range'" for="input-{{arg.name}}" ng-hide="arg.hidden">{{arg.description}}</label>
-
-                                        <input ng-if="arg.type == 'filepath'" id="input-{{arg.name}}" type=file name={{arg.name}} ng-model="selected_options.recording[name]['arguments'][arg.name]">
-                                        <input ng-if="arg.type == 'number'" id="input-{{arg.name}}" type=number name={{arg.name}} min={{arg.min}} max={{arg.max}} step={{arg.step}} ng-model="selected_options.recording[name]['arguments'][arg.name]">
-                                        <input ng-if="(arg.type == 'str' && arg.asknode == undefined && arg.options == undefined)" id="input-{{arg.name}}" type=text name={{arg.name}} ng-model="selected_options.recording[name]['arguments'][arg.name]" ng-required="{{arg.required == 'required'}}">
-                                        <select ng-if="(arg.type == 'str' && arg.asknode != undefined)" id="input-{{arg.name}}" ng-hide="arg.hidden" name={{arg.name}} ng-model="selected_options.recording[name]['arguments'][arg.name]" ng-required="{{arg.required == 'required'}}">
-                                            <option value="">-- choose {{arg.name}}{{arg.required == 'required' ? ' *' : ''}} --</option>
-                                            <option ng-repeat="entry in node[arg.asknode] | toArray | orderBy: 'name' " ng-if="entry.active" value="{{entry.name}}">{{entry.name}}</option>
-                                            <option ng-if="!(node[arg.asknode] | toArray).length" value="" disabled>No {{arg.name}} available</option>
-                                        </select>
-                                        <div ng-if="(arg.type == 'str' && arg.asknode != undefined && arg.required == 'required')" class="text-danger" ng-show="recordingoptionsform[arg.name].$invalid && recordingoptionsform[arg.name].$touched">
-                                            <small>{{arg.name}} is required</small>
-                                        </div>
-
-                                        <div ng-if="arg.type == 'date_range'" class="form-group">
-                                            <label for="input-{{arg.name}}">{{arg.description}}</label>
-                                            <div class="input-group" style="margin-top: 5px;">
-                                                <input ng-if="arg.type == 'date_range'" date-range-picker class="form-control date-picker" name={{arg.name}} id="input-{{arg.name}}" type="text" ng-model="selected_options.recording[name]['arguments'][arg.name]" placeholder="Click to select start and end date/time" style="background-color: #f9f9f9; cursor: pointer; font-weight: 500;" options="dateRangeOptions">
-                                                <div class="input-group-append">
-                                                    <span class="input-group-text" style="background-color: #337ab7; color: white; cursor: pointer;" onclick="$('#input-{{arg.name}}').focus();">
-                                                        <i class="fa fa-clock"></i>
-                                                    </span>
-                                                </div>
-                                            </div>
-                                            <small class="form-text text-muted" style="margin-top: 3px;">
-                                                Click to select start and end date/time for recording schedule
-                                            </small>
-                                        </div>
-
-                                        <div ng-if="arg.type == 'datetime'" class="input-group">
-                                            <input ng-if="arg.type == 'datetime'" date-range-picker class="form-control date-picker" id="input-{{arg.name}}" type=text name={{arg.name}} ng-model="selected_options.recording[name]['arguments'][arg.name]" options="{singleDatePicker: true, timePicker: true, timePicker24Hour : true, timePickerIncrement: 30, drops: up , autoApply : true , autoUpdateInput : true, locale: { format: 'YYYY-MM-DD HH:mm:ss' }}">
-                                            <div class="input-group-append">
-                                                <span class="input-group-text"><i class="fa fa-calendar"></i></span>
-                                            </div>
-                                        </div>
-
-                                    </li>
+                                        <li ng-repeat="arg in opt.arguments" ng-if="isArgumentVisible(arg, selected_options.recording[name]['arguments'])"
+                                            ng-class="{'arg-inline': arg.inline}"
+                                            ng-init="argModel = selected_options.recording[name]['arguments']; argSiblings = opt.arguments; argForm = 'recordingoptionsform'">
+                                            <div ng-include="'/static/pages/partials/option-argument.html'"></div>
+                                        </li>
                                 </ul>
                             </li>
                         </ul>
@@ -1296,6 +1333,62 @@
 
 
 <!-- Modal stop tracking /recording-->
+<!-- Low disk space, shown before a run starts instead of the start going ahead
+     silently. The figures come from the node (GET /device/<id>/storage?action=...),
+     which reads the device's df for real rather than trusting the cached percentage
+     behind the hard-drive icon. It never blocks: "Start anyway" is always there. -->
+<div class="modal fade" id="lowSpaceModal" tabindex="-1" role="dialog" aria-labelledby="lowSpaceModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h4 class="modal-title" id="lowSpaceModalLabel">
+                    <span class="fa-solid fa-triangle-exclamation text-warning"></span>
+                    {{device.name}} is low on disk space
+                </h4>
+                <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="modal-body">
+
+                <div ng-if="lowSpace.assessment.used_percent !== null" style="margin-bottom: 15px;">
+                    <div class="ProgressBarContainer" style="width: 100%; background-color: #ddd; border-radius: 4px;">
+                        <div class="ProgressBar" ng-style="{width: lowSpace.assessment.used_percent + '%'}"
+                             ng-class="{'bg-danger': lowSpace.assessment.used_percent >= 80, 'bg-warning': lowSpace.assessment.used_percent < 80}"
+                             style="height: 24px; line-height: 24px; text-align: center; color: white; border-radius: 4px;">
+                            {{lowSpace.assessment.used_percent}}%
+                        </div>
+                    </div>
+                </div>
+
+                <p ng-repeat="reason in lowSpace.assessment.reasons" ng-class="{'font-weight-bold': $first}">{{reason}}</p>
+
+                <p ng-if="lowSpace.assessment.reclaimable_bytes > 0" class="text-muted">
+                    Freeing space deletes those runs from the ethoscope only. The
+                    copies on the node are left untouched.
+                </p>
+
+                <p ng-if="lowSpace.assessment.reclaimable_bytes <= 0 && lowSpace.assessment.pending_runs > 0" class="text-muted">
+                    Nothing can be deleted safely until the node has finished copying
+                    them, which the backup service does every few minutes.
+                </p>
+
+                <p class="text-muted">
+                    Starting anyway is fine if you have room for this run — but a card
+                    that fills up mid-run loses the experiment.
+                </p>
+
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary"
+                        ng-if="lowSpace.assessment.reclaimable_bytes > 0"
+                        ng-click="ethoscope.lowSpaceFreeUp()">Free up space&hellip;</button>
+                <button type="button" class="btn btn-warning"
+                        ng-click="ethoscope.lowSpaceStartAnyway()">Start anyway</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <div class="modal fade" id="stopTrackingModal" tabindex="-1" role="dialog" aria-labelledby="stopTrackingModalLabel" aria-hidden="true">
     <div class="modal-dialog">
         <div class="modal-content">
@@ -1309,6 +1402,64 @@
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-dismiss="modal">No</button>
                 <button type="button" class="btn btn-primary" ng-click="ethoscope.stop()" data-dismiss="modal">Yes, of course!</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Change or cancel the automatic stop of a run already under way (#226). The
+     quick buttons are the common case - "give it another day" - and need no date
+     arithmetic from the user. The field below is for a specific time. Everything
+     here sends an absolute timestamp, so what is on screen is what the device is
+     asked for. -->
+<div class="modal fade" id="autostopModal" tabindex="-1" role="dialog" aria-labelledby="autostopModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h4 class="modal-title" id="autostopModalLabel">Automatic stop</h4>
+                <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+            </div>
+            <div class="modal-body">
+                <p ng-if="device.autostop_at">
+                    “{{device.name}}” is set to stop on
+                    <strong>{{ethoscope.start_date_time(device.autostop_at)}}</strong>,
+                    in {{ethoscope.remainingtime(device.autostop_at)}}.
+                </p>
+                <p ng-if="!device.autostop_at">
+                    “{{device.name}}” has no automatic stop set, so it will run until
+                    it is stopped by hand.
+                </p>
+
+                <div class="alert alert-danger" ng-if="autostop_form.error">
+                    <i class="fa fa-exclamation-triangle"></i> {{autostop_form.error}}
+                </div>
+
+                <label style="font-weight: 600;">{{device.autostop_at ? 'Run for longer' : 'Run for'}}</label>
+                <div class="btn-group" style="display: flex; gap: 8px; margin-bottom: 20px;">
+                    <button type="button" class="btn btn-default" ng-click="ethoscope.extend_autostop(6)">+6 hours</button>
+                    <button type="button" class="btn btn-default" ng-click="ethoscope.extend_autostop(24)">+1 day</button>
+                    <button type="button" class="btn btn-default" ng-click="ethoscope.extend_autostop(48)">+2 days</button>
+                    <button type="button" class="btn btn-default" ng-click="ethoscope.extend_autostop(168)">+1 week</button>
+                </div>
+
+                <label for="autostop-stop-at" style="font-weight: 600;">Or stop at a specific time</label>
+                <div class="input-group">
+                    <input id="autostop-stop-at" type="text" class="form-control"
+                           ng-model="autostop_form.stop_at"
+                           placeholder="YYYY-MM-DD HH:MM">
+                    <div class="input-group-append">
+                        <button type="button" class="btn btn-primary" ng-click="ethoscope.apply_autostop()">Set</button>
+                    </div>
+                </div>
+                <small class="form-text text-muted" style="margin-top: 5px;">
+                    The ethoscope's own clock, which the node keeps in step with its own.
+                </small>
+            </div>
+            <div class="modal-footer" style="display: flex; justify-content: space-between;">
+                <button type="button" class="btn btn-warning" ng-if="device.autostop_at"
+                        ng-click="ethoscope.set_autostop(null)">Cancel the automatic stop</button>
+                <span ng-if="!device.autostop_at"></span>
+                <button type="button" class="btn btn-secondary" data-dismiss="modal">Close</button>
             </div>
         </div>
     </div>

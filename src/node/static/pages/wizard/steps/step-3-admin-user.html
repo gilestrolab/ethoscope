@@ -60,13 +60,17 @@
                             </div>
                         </div>
 
-                        <div class="row">
-                            <div class="col-md-6">
+                        <!-- justify-content-start: the wizard centres rows, and without the PIN
+                             column Team/Group would sit alone in the middle. -->
+                        <div class="row justify-content-start">
+                            <!-- PINs are only asked for while authentication is on;
+                                 turning it on in the Remote Access step asks for one. -->
+                            <div class="col-md-6" ng-if="authEnabled">
                                 <div class="form-group">
-                                    <label for="adminPin">PIN Code</label>
+                                    <label for="adminPin">PIN Code <span class="text-danger">*</span></label>
                                     <input type="text" class="form-control" id="adminPin"
-                                           ng-model="adminUser.pin" placeholder="1234" maxlength="4">
-                                    <small class="form-text text-muted">4-digit PIN for device access</small>
+                                           ng-model="adminUser.pin" placeholder="1234" minlength="4" maxlength="8" required>
+                                    <small class="form-text text-muted">Required — at least 4 characters. This is what you'll use to log in.</small>
                                 </div>
                             </div>
                             <div class="col-md-6">

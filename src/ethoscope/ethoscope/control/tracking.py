@@ -22,7 +22,11 @@ from ethoscope.hardware.input.cameras import (
     OurPiCameraAsync,
     V4L2Camera,
 )
-from ethoscope.hardware.interfaces.interfaces import EthoscopeSensor, HardwareConnection
+from ethoscope.hardware.interfaces.interfaces import (
+    EthoscopeSensor,
+    HardwareConnection,
+    connectedUSB,
+)
 from ethoscope.io import (
     MySQLResultWriter,
     SQLiteResultWriter,
@@ -30,32 +34,18 @@ from ethoscope.io import (
 )
 from ethoscope.roi_builders.file_based_roi_builder import FileBasedROIBuilder
 from ethoscope.roi_builders.target_roi_builder import TargetGridROIBuilder
-from ethoscope.stimulators.composed_stimulator import ComposedStimulator
-from ethoscope.stimulators.multi_stimulator import MultiStimulator
-from ethoscope.stimulators.odour_stimulators import (
-    DynamicOdourSleepDepriver,
-    MiddleCrossingOdourStimulator,
-    MiddleCrossingOdourStimulatorFlushed,
-)
-from ethoscope.stimulators.optomotor_stimulators import OptoMidlineCrossStimulator
-from ethoscope.stimulators.sleep_depriver_stimulators import (
-    AGO,
-    ExperimentalSleepDepStimulator,
-    MiddleCrossingStimulator,
-    OptomotorSleepDepriver,
-    OptoSleepDepriver,
-    SleepDepStimulator,
-    mAGO,
-)
-from ethoscope.stimulators.sleep_restriction_stimulators import (
-    SimpleTimeRestrictedStimulator,
-    mAGOSleepRestriction,
-)
-from ethoscope.stimulators.stimulators import DefaultStimulator
+from ethoscope.stimulators.registry import STIMULATOR_CLASSES
 from ethoscope.trackers.adaptive_bg_tracker import AdaptiveBGModel
+from ethoscope.trackers.deep_tube import DeepTubeTracker
 from ethoscope.utils import pi
 from ethoscope.utils.debug import EthoscopeException
 from ethoscope.utils.description import DescribedObject
+from ethoscope.utils.scheduler import (  # noqa: F401
+    TimedStop,
+    TimedStopError,
+    format_countdown,
+    timedStop,  # resolved by name from configurations saved by earlier versions
+)
 
 
 class ExperimentalInformation(DescribedObject):
@@ -121,6 +111,34 @@ class ExperimentalInformation(DescribedObject):
                 "default": "",
                 "hidden": "true",
             },
+            {
+                "type": "int",
+                "name": "fade_in_seconds",
+                "description": "Light schedule: panel ramp-up duration at sunrise (s)",
+                "default": 1,
+                "hidden": "true",
+            },
+            {
+                "type": "int",
+                "name": "fade_out_seconds",
+                "description": "Light schedule: panel ramp-down duration at sunset (s)",
+                "default": 1,
+                "hidden": "true",
+            },
+            {
+                "type": "int",
+                "name": "max_light",
+                "description": "Light schedule: peak panel brightness (0..100 %)",
+                "default": 100,
+                "hidden": "true",
+            },
+            {
+                "type": "int",
+                "name": "crepuscular",
+                "description": "Light schedule: 1 = sunset-like S-curve fade, 0 = hard on/off",
+                "default": 0,
+                "hidden": "true",
+            },
         ],
     }
 
@@ -134,6 +152,10 @@ class ExperimentalInformation(DescribedObject):
         lights_off="",
         light_period_minutes=1440,
         light_cycle_anchor="",
+        fade_in_seconds=1,
+        fade_out_seconds=1,
+        max_light=100,
+        crepuscular=0,
     ):
         self._check_code(code)
         self._info_dic = {
@@ -145,6 +167,10 @@ class ExperimentalInformation(DescribedObject):
             "lights_off": lights_off,
             "light_period_minutes": light_period_minutes,
             "light_cycle_anchor": light_cycle_anchor,
+            "fade_in_seconds": fade_in_seconds,
+            "fade_out_seconds": fade_out_seconds,
+            "max_light": max_light,
+            "crepuscular": crepuscular,
         }
 
     def _check_code(self, code):
@@ -168,8 +194,22 @@ class ControlThread(Thread):
     Note: Options are passed and shown only if the remote class contains a "_description" field!
     """
 
-    _auto_SQL_backup_at_stop = False
     LIGHT_SCHEDULE_FILE = "/run/ethoscope/light_schedule.json"
+
+    # How often the autostop supervisor compares the clock against its target.
+    # It polls rather than sleeping out a countdown so that a clock correction -
+    # which the node pushes to devices routinely - moves the stop with the clock
+    # instead of leaving it where the arithmetic put it at start. Twenty seconds
+    # is invisible against experiments measured in days and costs nothing.
+    _AUTOSTOP_POLL_SECONDS = 20
+
+    # Class-level defaults so stop() is safe on any instance, including one whose
+    # __init__ raised part way through - __del__ calls stop() on it regardless.
+    # _init_autostop_state() shadows all four with per-instance values.
+    _autostop_at = None
+    _autostop_cancel = None
+    _autostop_thread = None
+    _autostop_fired = False
 
     _option_dict = OrderedDict(
         [
@@ -182,27 +222,8 @@ class ControlThread(Thread):
             (
                 "interactor",
                 {
-                    "possible_classes": [
-                        DefaultStimulator,
-                        ComposedStimulator,
-                        SleepDepStimulator,
-                        OptomotorSleepDepriver,
-                        MiddleCrossingStimulator,
-                        # SystematicSleepDepInteractor,
-                        ExperimentalSleepDepStimulator,
-                        # GearMotorSleepDepStimulator,
-                        # DynamicOdourDeliverer,
-                        DynamicOdourSleepDepriver,
-                        OptoMidlineCrossStimulator,
-                        OptoSleepDepriver,
-                        MiddleCrossingOdourStimulator,
-                        MiddleCrossingOdourStimulatorFlushed,
-                        mAGO,
-                        AGO,
-                        mAGOSleepRestriction,
-                        SimpleTimeRestrictedStimulator,
-                        MultiStimulator,
-                    ],
+                    # One list, shared with MultiStimulator (stimulators/registry.py).
+                    "possible_classes": list(STIMULATOR_CLASSES),
                 },
             ),
             (
@@ -214,7 +235,10 @@ class ControlThread(Thread):
             (
                 "tracker",
                 {
-                    "possible_classes": [AdaptiveBGModel],
+                    # The first is the default. Background subtraction stays for
+                    # experimental machines, and as the fallback for any setup
+                    # DeepTubeTracker cannot track (see _choose_tracker).
+                    "possible_classes": [DeepTubeTracker, AdaptiveBGModel],
                 },
             ),
             (
@@ -242,13 +266,25 @@ class ControlThread(Thread):
                     ],
                 },
             ),
+            (
+                "time_control",
+                {
+                    "possible_classes": [TimedStop],
+                },
+            ),
         ]
     )
 
     # some classes do not need to be offered as choices to the user in normal conditions
     # these are shown only if the machine is not a PI
     _is_a_rPi = pi.isMachinePI() and pi.hasPiCamera() and not pi.isExperimental()
-    _hidden_options = {"camera", "tracker"}  # result_writer is now always available
+    # The tracker is offered only on experimental machines: everywhere else DeepTubeTracker
+    # runs, falling back to background subtraction where it cannot. result_writer is
+    # always available.
+    _hidden_options = {"camera", "tracker"}
+
+    # Tracks any arena at any resolution; used when the chosen tracker cannot.
+    FALLBACK_TRACKER = AdaptiveBGModel
 
     for k in _option_dict:
         _option_dict[k]["class"] = _option_dict[k]["possible_classes"][0]
@@ -283,6 +319,9 @@ class ControlThread(Thread):
         self._monit_args = args
         self._monit_kwargs = kwargs
         self._metadata = None
+        # Why the last ROI build failed, so the user is told the real cause
+        # rather than a fixed "insufficient targets" message.
+        self._roi_build_error = None
 
         # for FPS computation
         self._last_info_t_stamp = 0
@@ -351,10 +390,16 @@ class ControlThread(Thread):
             "id": machine_id,
             "name": name,
             "version": version,
-            "used_space": pi.get_partition_info(ethoscope_dir)["Use%"].replace("%", ""),
+            "used_space": pi.used_space_percent(ethoscope_dir),
+            "autostop": False,
+            "autostop_at": None,
         }
         self._monit = None
         self._drawer = None  # Initialize drawer to None until monitor starts
+
+        # Kept so the used-space figure can be refreshed later, not just here.
+        self._ethoscope_dir = ethoscope_dir
+        self._used_space_checked_at = time.time()
 
         # Initialize cache directory first
         self._cache_dir = os.path.join(ethoscope_dir, "cache")
@@ -389,9 +434,7 @@ class ControlThread(Thread):
                     "id": machine_id,
                     "name": name,
                     "version": version,
-                    "used_space": pi.get_partition_info(ethoscope_dir)["Use%"].replace(
-                        "%", ""
-                    ),
+                    "used_space": pi.used_space_percent(ethoscope_dir),
                 }
 
         # Final safety check: ensure _info is always a dictionary
@@ -403,9 +446,7 @@ class ControlThread(Thread):
                 "id": machine_id,
                 "name": name,
                 "version": version,
-                "used_space": pi.get_partition_info(ethoscope_dir)["Use%"].replace(
-                    "%", ""
-                ),
+                "used_space": pi.used_space_percent(ethoscope_dir),
             }
 
         # Initialize database info now that _info is fully constructed
@@ -448,10 +489,162 @@ class ControlThread(Thread):
                         f"Failed to get backup filename from metadata cache during initialization: {e}"
                     )
 
+        self._init_autostop_state()
         self._parse_user_options(data)
 
         logging.info("Starting a new monitor control thread")
         super().__init__()
+
+    def _init_autostop_state(self):
+        """
+        Set up the bookkeeping for the automatic stop.
+
+        Called from the constructor of every control thread. It is separate from
+        __init__ because ControlThreadVideoRecording builds its own _info and calls
+        Thread.__init__ directly, so there is no single constructor to hang this on.
+        """
+        self._autostop_at = None
+        self._autostop_cancel = None
+        self._autostop_thread = None
+        self._autostop_fired = False
+
+    def _arm_autostop(self, start_time=None, kwargs=None):
+        """
+        Schedule the automatic stop the user asked for, if any.
+
+        Args:
+            start_time (float): Unix timestamp the experiment is starting from. A
+                duration is counted from here. Defaults to now.
+            kwargs (dict): TimedStop arguments to use instead of the ones the
+                experiment was started with. Used to change the stop of a run that
+                is already under way.
+
+        Raises:
+            TimedStopError: If the requested stop is malformed or already past. This
+                is deliberately fatal: it happens at the very start of the run, and a
+                user who asked for an automatic stop and did not get one would only
+                find out days later.
+        """
+        if start_time is None:
+            start_time = time.time()
+
+        TimedStopClass = self._option_dict["time_control"]["class"]
+        if kwargs is None:
+            kwargs = self._option_dict["time_control"]["kwargs"]
+        timed_stop = TimedStopClass(**kwargs)
+
+        self._set_autostop(timed_stop.resolve(start_time), reference=start_time)
+
+    def set_autostop(self, data=None):
+        """
+        Change or cancel the automatic stop of an experiment already under way.
+
+        This is the point of the feature for anyone who is already running: extending
+        a run otherwise means stopping and restarting it, which is exactly what an
+        automatic stop is there to avoid.
+
+        Args:
+            data (dict): TimedStop arguments. ``stop_at`` is an absolute time and
+                means what it says. A ``duration`` is counted from **now**, not from
+                when the experiment started, so "01:00:00" reads as "run for one more
+                day". Empty, or a zero duration with no ``stop_at``, cancels the stop.
+
+        Returns:
+            dict: The resulting ``autostop`` run length and ``autostop_at`` timestamp.
+
+        Raises:
+            TimedStopError: If the requested stop is malformed or already past. The
+                experiment is left running on its existing schedule.
+        """
+        now = time.time()
+        self._arm_autostop(start_time=now, kwargs=dict(data or {}))
+
+        return {
+            "autostop": self._info["autostop"],
+            "autostop_at": self._info["autostop_at"],
+        }
+
+    def _set_autostop(self, stop_at, reference=None):
+        """
+        Point the automatic stop at a given time, replacing any existing one.
+
+        Args:
+            stop_at (float|None): Unix timestamp to stop at, or None to cancel.
+            reference (float): Unix timestamp the reported run length is measured
+                from. Defaults to now, which is what a stop re-armed mid-experiment
+                wants; arming at the start passes the start time, so a 24 h run reads
+                as one day rather than as the 23:59 that measuring from a moment later
+                and truncating would give.
+        """
+        self._cancel_autostop()
+
+        self._info["autostop_at"] = stop_at
+        if stop_at is None:
+            self._info["autostop"] = False
+            return
+
+        self._autostop_at = stop_at
+        # The interface has always been given a DD:HH:MM run length rather than a
+        # timestamp, so keep feeding it one; autostop_at is what anything new
+        # should read.
+        if reference is None:
+            reference = time.time()
+        self._info["autostop"] = format_countdown(stop_at - reference)
+
+        self._autostop_cancel = threading.Event()
+        self._autostop_thread = threading.Thread(
+            target=self._autostop_supervisor,
+            args=(self._autostop_cancel,),
+            daemon=True,
+            name="autostop_supervisor",
+        )
+        self._autostop_thread.start()
+        logging.info(
+            "Experiment will stop automatically at "
+            f"{datetime.datetime.fromtimestamp(stop_at).isoformat(timespec='seconds')}"
+        )
+
+    def _cancel_autostop(self):
+        """
+        Cancel any scheduled automatic stop.
+
+        Safe to call when nothing is scheduled, and safe to call from the supervisor
+        itself - the thread is never joined, so a supervisor that cancels itself on
+        the way out does not deadlock.
+        """
+        if self._autostop_cancel is not None:
+            self._autostop_cancel.set()
+
+        self._autostop_at = None
+        self._autostop_cancel = None
+        self._autostop_thread = None
+        self._info["autostop_at"] = None
+
+    def _autostop_supervisor(self, cancel):
+        """
+        Wait for the scheduled stop time, then stop the experiment.
+
+        Args:
+            cancel (threading.Event): Set when this supervisor has been superseded or
+                cancelled. Passed in rather than read off the instance so that a
+                supervisor replaced mid-run cannot act on its successor's state.
+        """
+        while True:
+            target = self._autostop_at
+            if target is None or cancel.is_set():
+                return
+
+            remaining = target - time.time()
+            if remaining <= 0:
+                logging.info("Automatic stop time reached, stopping the experiment")
+                self._autostop_fired = True
+                self.stop()
+                return
+
+            # Sleep the poll interval, or the remainder if that is shorter, so the
+            # stop lands on the second rather than up to a poll interval late.
+            if cancel.wait(min(self._AUTOSTOP_POLL_SECONDS, remaining)):
+                return
 
     def _create_backup_filename(self):
         current_time = self.info["time"]
@@ -478,6 +671,122 @@ class ControlThread(Thread):
             "partitions": pi.get_partition_info(),
             "SD_CARD_NAME": pi.get_SD_CARD_NAME(),
         }
+
+    @staticmethod
+    def _acquisition_metadata(cam, TrackerClass=None):
+        """
+        Acquisition context for the METADATA table, one queryable field each.
+
+        Everything here is needed to decide whether two experiments are
+        comparable. Sleep scoring depends on the sampling rate and on image
+        noise, both of which depend on the FPS cap, the analogue gain, the
+        camera tuning and the Pi generation - none of which used to be recorded
+        anywhere, so a database could not be audited after the fact (issue #222).
+        ``hardware_info`` carries some of this already, but only as one
+        stringified blob that cannot be queried or compared across runs.
+
+        Every field is collected defensively: diagnostics must never be the
+        reason an experiment fails to start.
+
+        Args:
+            cam: The camera instance in use.
+            TrackerClass: The tracker class selected for this run.
+
+        Returns:
+            dict: Metadata fields, with None where a value is unavailable.
+        """
+
+        def _safe(fn, default=None):
+            try:
+                return fn()
+            except Exception as e:
+                logging.warning(f"Could not collect acquisition metadata: {e}")
+                return default
+
+        def _picamera2_version():
+            from importlib.metadata import version
+
+            return version("picamera2")
+
+        def _camera_attr(name):
+            """
+            Read an acquisition attribute from the camera or its frame grabber.
+
+            The Pi cameras delegate acquisition to a frame-grabber process held
+            as ``_p``, so target_fps and the exposure regime live one level down;
+            simpler cameras keep them on the camera itself. Both are checked
+            because reading only the camera left these two fields empty in the
+            database on a real device.
+            """
+            for obj in (cam, getattr(cam, "_p", None)):
+                if obj is not None and getattr(obj, name, None) is not None:
+                    return getattr(obj, name)
+            return None
+
+        def _module_status():
+            """
+            Which known stimulator modules are plugged in, from USB IDs alone.
+
+            Reason: the stimulator logs has_interacted whether or not a module
+            answers, so a database could not tell a run that stimulated the
+            animals from one that only intended to. The serial port is left
+            closed on purpose - opening it resets an Arduino, and the
+            stimulator's own connection is about to use it.
+
+            Returns:
+                tuple: (connected, info). connected is True/False, or None when
+                USB cannot be probed; info maps each module found to its name
+                and USB IDs, or is None when nothing was found.
+            """
+            _, found = connectedUSB()
+            if "noUSB" in found:
+                return None, None
+            info = {
+                k: {"name": v.get("name"), "id": v.get("id")} for k, v in found.items()
+            }
+            return bool(found), info or None
+
+        module_connected, module_info = _safe(_module_status, default=(None, None))
+
+        metadata = {
+            # Sampling rate: the configured ceiling, and what the camera was
+            # actually asked for (they differ for video recording).
+            "maxfps_setting": _safe(pi.get_maxfps_setting),
+            "target_fps": _safe(lambda: _camera_attr("_target_fps")),
+            # Exposure regime. With the gain pinned, the FPS ceiling doubles as
+            # an exposure ceiling; 'exposure_decoupled' records whether this
+            # build lets auto-exposure integrate beyond 1 / target_fps.
+            "gain_setting": _safe(pi.get_gain_setting),
+            "exposure_decoupled": _safe(lambda: _camera_attr("_exposure_decoupled")),
+            # 'exposure_first': gain automatic, raised only once the exposure
+            # is at its ceiling (tracking since 2026-10); 'pinned_gain': gain
+            # fixed at gain_setting. None for cameras without the choice.
+            "exposure_policy": _safe(
+                lambda: {True: "exposure_first", False: "pinned_gain"}.get(
+                    _camera_attr("_exposure_first")
+                )
+            ),
+            # Camera tuning: what this sensor needs, and what was really loaded.
+            # "DEFAULT" means it fell back to libcamera's colour tuning and this
+            # run is not comparable with a correctly tuned one.
+            "camera_tuning_expected": _safe(pi.get_camera_tuning_file),
+            "camera_tuning_loaded": _safe(pi.get_camera_tuning_status),
+            "camera_sensor": _safe(lambda: pi.getPiCameraVersion()),
+            # Platform: determines whether the FPS ceiling actually binds.
+            "pi_version": _safe(pi.pi_version),
+            "picamera2_version": _safe(_picamera2_version),
+            # Which algorithm produced the positions in this database.
+            "tracker_class": (
+                getattr(TrackerClass, "__name__", None) if TrackerClass else None
+            ),
+            # For a learned tracker: which model, on which OpenCV and threads.
+            "tracker_model": _safe(getattr(TrackerClass, "model_info", lambda: None)),
+            # Whether a stimulator module was physically attached, and which.
+            "module_connected": module_connected,
+            "module_info": module_info,
+        }
+
+        return {k: str(v) if v is not None else None for k, v in metadata.items()}
 
     @property
     def info(self):
@@ -567,7 +876,13 @@ class ControlThread(Thread):
             logging.warning(f"No field {field}, using default")
             return None, {}
 
-        Class = eval(subdata["name"])
+        # Reason: a class the field offers is resolved from that list, so the
+        # stimulator registry serves both the options and the start request.
+        # eval() remains for names the list does not carry, such as aliases
+        # saved by earlier versions (timedStop).
+        offered = {c.__name__: c for c in self._option_dict[field]["possible_classes"]}
+        name = subdata["name"]
+        Class = offered[name] if name in offered else eval(name)
         kwargs = subdata["arguments"]
 
         return Class, kwargs
@@ -593,11 +908,32 @@ class ControlThread(Thread):
             self._option_dict[key]["class"] = Class
             self._option_dict[key]["kwargs"] = kwargs
 
+    def _refresh_used_space(self):
+        """
+        Re-read the data partition, at most once every pi.USED_SPACE_TTL_S.
+
+        Reason: this figure used to be taken once in __init__ and never again, so
+        the hard-drive icon in the web interface showed whatever was true when the
+        listener last started or the current run began. Freeing space on a device
+        did not move it for days, which made the reading worse than useless. The
+        TTL keeps df off the poll path — info is read every few seconds per
+        device — while bounding the staleness to a minute.
+        """
+        now = time.time()
+        if now - self._used_space_checked_at < pi.USED_SPACE_TTL_S:
+            return
+        self._used_space_checked_at = now
+
+        used = pi.used_space_percent(getattr(self, "_ethoscope_dir", ""))
+        if used is not None:
+            self._info["used_space"] = used
+
     def _update_info(self):
         """
         Updates a dictionary with information that relates to the current status of the machine, ie data linked for instance to data acquisition
         Information that is not related to control and it is not experiment-dependent will come from elsewhere
         """
+        self._refresh_used_space()
 
         if self._monit is None:
             return
@@ -618,6 +954,12 @@ class ControlThread(Thread):
                 # "last_positions":pos,
                 "last_time_stamp": t,
                 "fps": f,
+                # Acquisition quality, refreshed by the monitor on a slow
+                # interval. Rides along with the existing payload so the node
+                # needs no new endpoint to display it (issue #222).
+                "diagnostics": self._monit.diagnostics,
+                # Camera dropouts ridden out during this run, for the node page.
+                "camera": self._monit.camera_state(),
             }
 
         if self._drawer:
@@ -664,6 +1006,48 @@ class ControlThread(Thread):
         self._last_info_t_stamp = wall_time
         self._last_info_frame_idx = frame_idx
 
+    def _build_stimulators(
+        self, rois, hardware_connection, StimulatorClass, stimulator_kwargs
+    ):
+        """
+        Build one stimulator per ROI and tell each one the arena it serves.
+
+        Args:
+            rois (list): The arena's ROIs.
+            hardware_connection (HardwareConnection): The run's connection to
+                the module, shared by every stimulator.
+            StimulatorClass (type): The stimulator class the user asked for.
+            stimulator_kwargs (dict): Its arguments.
+
+        Returns:
+            list: One stimulator per ROI, in ROI order.
+
+        Raises:
+            EthoscopeException: If a stimulator cannot be built.
+        """
+        # Reason: this used to fall back to DefaultStimulator when construction
+        # failed, so a bad parameter or an unknown trigger_type produced an
+        # experiment that tracked perfectly, looked healthy in the UI and
+        # delivered nothing at all — undetectable until the data came back days
+        # later. A stimulator the user asked for must either work or say so.
+        stimulators = []
+        for i, _roi in enumerate(rois):
+            try:
+                stimulator = StimulatorClass(hardware_connection, **stimulator_kwargs)
+                # A module's channel map depends on the arena's layout.
+                stimulator.bind_arena(rois)
+            except Exception as e:
+                raise EthoscopeException(
+                    f"Could not build {StimulatorClass.__name__} for ROI {i+1} "
+                    f"with {stimulator_kwargs}: {e}. Refusing to start an "
+                    f"experiment that would silently deliver no stimulus."
+                ) from e
+            logging.info(
+                f"Successfully created stimulator {i+1}/{len(rois)}: {type(stimulator).__name__}"
+            )
+            stimulators.append(stimulator)
+        return stimulators
+
     def _start_tracking(
         self,
         camera,
@@ -684,22 +1068,9 @@ class ControlThread(Thread):
         )
         logging.info(f"Number of ROIs: {len(rois)}")
 
-        stimulators = []
-        for i, _roi in enumerate(rois):
-            try:
-                stimulator = StimulatorClass(hardware_connection, **stimulator_kwargs)
-                logging.info(
-                    f"Successfully created stimulator {i+1}/{len(rois)}: {type(stimulator).__name__}"
-                )
-                stimulators.append(stimulator)
-            except Exception as e:
-                logging.error(f"Failed to create stimulator {i+1}/{len(rois)}: {e}")
-                # Fall back to DefaultStimulator
-                from ethoscope.stimulators.stimulators import DefaultStimulator
-
-                fallback_stimulator = DefaultStimulator(None)
-                logging.warning(f"Using DefaultStimulator fallback for ROI {i+1}")
-                stimulators.append(fallback_stimulator)
+        stimulators = self._build_stimulators(
+            rois, hardware_connection, StimulatorClass, stimulator_kwargs
+        )
 
         kwargs = self._monit_kwargs.copy()
         kwargs.update(tracker_kwargs)
@@ -786,6 +1157,18 @@ class ControlThread(Thread):
 
         self._monit.run(result_writer, self._drawer)
 
+    def _release_camera_after_failed_start(self, cam):
+        """Close the camera of a start that will not happen, so the next one finds it free."""
+        try:
+            cam._close()
+            # Add a delay to allow camera hardware to reset
+            time.sleep(2.0)
+            logging.info(
+                "Camera cleanup completed, hardware should be available for next attempt"
+            )
+        except Exception as cleanup_error:
+            logging.error(f"Error during camera cleanup: {cleanup_error}")
+
     def _set_tracking_from_scratch(self):
         """ """
         CameraClass = self._option_dict["camera"]["class"]
@@ -827,17 +1210,13 @@ class ControlThread(Thread):
 
         # Handle detection failure
         if reference_points is None or rois is None:
-            try:
-                cam._close()
-                # Add a delay to allow camera hardware to reset
-                time.sleep(2.0)
-                logging.info(
-                    "Camera cleanup completed, hardware should be available for next attempt"
-                )
-            except Exception as cleanup_error:
-                logging.error(f"Error during camera cleanup: {cleanup_error}")
+            self._release_camera_after_failed_start(cam)
             # Return None to indicate failure instead of raising exception
             return None
+
+        TrackerClass, tracker_kwargs, tracker_fallback = self._choose_tracker(
+            TrackerClass, tracker_kwargs, cam.resolution, rois
+        )
 
         logging.info("Initialising monitor")
         cam.restart()
@@ -851,6 +1230,11 @@ class ControlThread(Thread):
         )
 
         self._info["experimental_info"] = ExpInfoClass(**exp_info_kwargs).info_dic
+        # Shown on the node's tracking page, and stored with the run's metadata.
+        self._info["experimental_info"]["tracker"] = {
+            "name": TrackerClass.__name__,
+            "fallback": tracker_fallback,
+        }
 
         # Debug: log the final experimental_info
         logging.info(
@@ -930,11 +1314,21 @@ class ControlThread(Thread):
             "experimental_info": str(self._info["experimental_info"]),
             "selected_options": str(self._option_dict),
             "hardware_info": str(self.hw_info),
-            "reference_points": str([(p[0], p[1]) for p in reference_points]),
+            # Reason: reference_points is a float32 array, so p[0] is a numpy
+            # scalar. NumPy 2.0 changed scalar repr from "1205.1133" to
+            # "np.float32(1205.1133)", and str() of the list uses repr on its
+            # elements, so every run since that upgrade wrote coordinates no
+            # consumer can read back without numpy in scope: json.loads fails
+            # and ast.literal_eval fails. Two thirds of the recent archive is
+            # affected. Coercing to plain floats restores the original format.
+            "reference_points": str(
+                [(float(p[0]), float(p[1])) for p in reference_points]
+            ),
             "backup_filename": self._info["backup_filename"],
             "result_writer_type": result_writer_type,
             "sqlite_source_path": sqlite_source_path,
         }
+        self._metadata.update(self._acquisition_metadata(cam, TrackerClass))
 
         # This is useful to retrieve the latest run's information after a reboot
         # Now stored in cache files instead of separate pickle file
@@ -1146,6 +1540,34 @@ class ControlThread(Thread):
             time_offset,
         )
 
+    def _choose_tracker(self, TrackerClass, tracker_kwargs, frame_size, rois):
+        """
+        Keep the chosen tracker if it can track this setup, else use the fallback.
+
+        DeepTubeTracker only tracks tube arenas at 1280x960 (and needs its model).
+        Any other setup is tracked with background subtraction instead of being
+        refused, and the choice is recorded where the run reads it back.
+
+        Args:
+            TrackerClass: The tracker chosen for the run (or the default).
+            tracker_kwargs (dict): Its arguments.
+            frame_size (tuple[int, int]): Camera frame ``(width, height)``.
+            rois (list): The experiment's ROIs.
+
+        Returns:
+            tuple: ``(TrackerClass, tracker_kwargs, fallback_reason)``; the reason is
+            ``""`` when the chosen tracker is kept.
+        """
+        check_setup = getattr(TrackerClass, "check_setup", None)
+        problem = check_setup(frame_size, rois) if callable(check_setup) else None
+        if not problem:
+            return TrackerClass, tracker_kwargs, ""
+
+        logging.warning(f"{problem}; tracking with {self.FALLBACK_TRACKER.__name__}")
+        self._option_dict["tracker"]["class"] = self.FALLBACK_TRACKER
+        self._option_dict["tracker"]["kwargs"] = {}
+        return self.FALLBACK_TRACKER, {}, problem
+
     def _detect_and_store_targets(self, cam):
         """
         Detect targets using ROI builder and store coordinates in experimental_info.
@@ -1159,14 +1581,21 @@ class ControlThread(Thread):
         ROIBuilderClass = self._option_dict["roi_builder"]["class"]
         roi_builder_kwargs = self._option_dict["roi_builder"]["kwargs"]
 
-        roi_builder = ROIBuilderClass(**roi_builder_kwargs)
-
         try:
+            # Inside the try: constructing the builder is where a bad or missing
+            # template fails, and that escaped as a raw traceback in the device's
+            # error field rather than a sentence the user can act on.
+            roi_builder = ROIBuilderClass(**roi_builder_kwargs)
+
             reference_points, rois = roi_builder.build(cam)
 
             # Handle graceful failure when ROI building returns None values
             if reference_points is None or rois is None:
                 logging.warning("ROI building failed: insufficient targets detected.")
+                self._roi_build_error = (
+                    "ROI building failed: insufficient targets detected. Please "
+                    "check your arena has 3 circular targets visible."
+                )
                 # Save debug image to help user understand the issue
                 self._save_roi_debug_image(cam, "Insufficient targets detected")
                 return None, None
@@ -1184,6 +1613,12 @@ class ControlThread(Thread):
 
         except (EthoscopeException, Exception) as e:
             logging.error(f"Target detection failed: {e}")
+            # Reason: keep the actual cause. It used to be logged and then
+            # discarded, and every failure - a broken template, an OpenCV type
+            # error, a missing file - was reported to the user as "insufficient
+            # targets detected", sending them to check the arena and the camera
+            # when the fault was elsewhere.
+            self._roi_build_error = f"ROI building failed: {e}"
             # Save debug image with exception details
             self._save_roi_debug_image(cam, f"Target detection error: {str(e)}")
             return None, None
@@ -1285,6 +1720,20 @@ class ControlThread(Thread):
             self._last_info_t_stamp = 0
             self._last_info_frame_idx = 0
 
+            # Armed before any of the expensive setup, so a malformed stop time is
+            # reported straight away rather than after the ROIs have been built, and
+            # so a stop scheduled during a long initialisation is still honoured.
+            try:
+                self._arm_autostop()
+            except TimedStopError as e:
+                # A stop time the user typed wrong, or one that has already passed.
+                # Report it plainly and leave the device free to be started again,
+                # rather than burying a readable message in a traceback.
+                logging.error(f"Refusing to start: {e}")
+                self._info["status"] = "stopped"
+                self._info["error"] = str(e)
+                return
+
             # Always create a new tracking instance (pickle resume logic removed)
             tracking_setup = self._set_tracking_from_scratch()
 
@@ -1294,8 +1743,9 @@ class ControlThread(Thread):
                     "Tracking setup failed. Please check your arena setup and try again."
                 )
                 self._info["status"] = "stopped"  # Keep device available for restart
-                self._info["error"] = (
-                    "ROI building failed: insufficient targets detected. Please check your arena has 3 circular targets visible."
+                self._info["error"] = self._roi_build_error or (
+                    "ROI building failed: insufficient targets detected. Please "
+                    "check your arena has 3 circular targets visible."
                 )
                 # Don't exit, just stop this tracking attempt - device remains available
                 return  # Exit gracefully without crashing
@@ -1330,8 +1780,7 @@ class ControlThread(Thread):
                     stimulator_kwargs,
                     time_offset=time_offset,
                 )
-
-            # self.stop()
+            self._end_if_camera_ended(cam)
 
         except EthoscopeException as e:
             if e.img is not None:
@@ -1375,6 +1824,10 @@ class ControlThread(Thread):
                 self.stop(traceback.format_exc())
 
         finally:
+            # Covers every way out of run(), including the graceful return taken when
+            # ROI building fails, which never reaches stop().
+            self._cancel_autostop()
+
             try:
                 if cam is not None:
                     cam._close()
@@ -1388,6 +1841,34 @@ class ControlThread(Thread):
             except Exception:
                 logging.warning("Could not close hardware connection properly")
                 pass
+
+    def _end_if_camera_ended(self, cam):
+        """
+        Stop the run when the Monitor returned without being asked to.
+
+        Reason: the Monitor also returns when the camera stops yielding frames.
+        The status then stayed "running" with nothing behind it: after a camera
+        that could not be brought back from a dropout, or at the end of a video.
+
+        Args:
+            cam: The run's camera.
+        """
+        if self._info.get("status") != "running":
+            return  # a stop was requested, and is under way
+        if isinstance(cam, MovieVirtualCamera):
+            logging.info("The video has ended")
+            self.stop()
+            return
+        state_fn = getattr(cam, "camera_state", None)
+        state = state_fn() if callable(state_fn) else {}
+        if state.get("gave_up"):
+            self.stop(
+                "The camera stopped delivering frames and could not be reopened "
+                f"(dropout {state.get('dropouts')}, power: {state.get('last_power')}). "
+                "Check this ethoscope's power supply and camera cable."
+            )
+        else:
+            self.stop("The camera stopped delivering frames.")
 
     def _write_light_schedule(self):
         """Write light schedule config file for the light daemon.
@@ -1424,12 +1905,35 @@ class ControlThread(Thread):
             except (TypeError, ValueError):
                 anchor = None
 
+            # Fade timing + peak brightness. Defaults mirror the firmware so an
+            # unconfigured ethoscope behaves like a binary on/off transition.
+            def _coerce_int(raw, default, lo=None, hi=None):
+                try:
+                    v = int(raw) if raw not in (None, "") else default
+                except (TypeError, ValueError):
+                    return default
+                if lo is not None and v < lo:
+                    return lo
+                if hi is not None and v > hi:
+                    return hi
+                return v
+
+            fade_in_seconds = _coerce_int(exp_info.get("fade_in_seconds"), 1, lo=0)
+            fade_out_seconds = _coerce_int(exp_info.get("fade_out_seconds"), 1, lo=0)
+            max_light = _coerce_int(exp_info.get("max_light"), 100, lo=0, hi=100)
+            # crepuscular: any truthy value → 1; defaults to legacy hard-transition behaviour.
+            crepuscular = bool(_coerce_int(exp_info.get("crepuscular"), 0))
+
             schedule = {
                 "lights_on": lights_on,
                 "lights_off": lights_off,
                 "active": bool(lights_on and lights_off),
                 "period_minutes": period_minutes,
                 "anchor": anchor,
+                "fade_in_seconds": fade_in_seconds,
+                "fade_out_seconds": fade_out_seconds,
+                "max_light": max_light,
+                "crepuscular": crepuscular,
                 "updated_at": time.time(),
             }
 
@@ -1518,6 +2022,10 @@ class ControlThread(Thread):
                 "lights_on": "",
                 "lights_off": "",
                 "active": False,
+                "fade_in_seconds": 1,
+                "fade_out_seconds": 1,
+                "max_light": 100,
+                "crepuscular": False,
                 "updated_at": time.time(),
             }
 
@@ -1537,8 +2045,20 @@ class ControlThread(Thread):
             self._info["status"] = "stopping"
             self._info["time"] = time.time()
 
+            self._cancel_autostop()
+
             # Clear light schedule so the daemon turns off the LED
             self._clear_light_schedule()
+
+            # Reason: the reset below wipes the user/location, but they are still
+            # needed further down to fill experimental_info["previous"], which is
+            # what the node shows as the last known user/location of the device.
+            _exp_info = self._info.get("experimental_info") or {}
+            if not isinstance(_exp_info, dict):
+                _exp_info = {}
+            _last_exp_info = _exp_info.get("current", _exp_info) or {}
+            _last_user = _last_exp_info.get("name", "")
+            _last_location = _last_exp_info.get("location", "")
 
             # we reset all the user data of the latest experiment except the run_id
             # a new run_id will be created when we start another experiment
@@ -1554,11 +2074,6 @@ class ControlThread(Thread):
                 self._monit.stop()
                 self._monit = None
 
-                if self._auto_SQL_backup_at_stop:
-                    logging.info("Performing a SQL dump of the database.")
-                    t = Thread(target=pi.SQL_dump)
-                    t.start()
-
             self._info["status"] = "stopped"
             self._info["time"] = time.time()
             self._info["error"] = error
@@ -1569,7 +2084,12 @@ class ControlThread(Thread):
                 try:
                     # Determine if this was a graceful stop or an error
                     is_graceful = error is None
-                    stop_reason = "error" if error else "user_stop"
+                    if error:
+                        stop_reason = "error"
+                    elif self._autostop_fired:
+                        stop_reason = "autostop"
+                    else:
+                        stop_reason = "user_stop"
 
                     self._metadata_cache.finalize_cache(
                         self._tracking_start_time,
@@ -1630,14 +2150,8 @@ class ControlThread(Thread):
                     {
                         "date_time": self._info["time"],
                         "backup_filename": self._info["backup_filename"],
-                        "user": self._info["experimental_info"]
-                        .get("current", {})
-                        .get("name", "")
-                        or self._info["experimental_info"].get("name", ""),
-                        "location": self._info["experimental_info"]
-                        .get("current", {})
-                        .get("location", "")
-                        or self._info["experimental_info"].get("location", ""),
+                        "user": _last_user,
+                        "location": _last_location,
                     }
                 )
 

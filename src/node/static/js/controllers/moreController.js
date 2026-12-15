@@ -4,7 +4,7 @@ function maxLengthCheck(object) {
 }
 
 (function(){
-    var moreController = function($scope, $http, $timeout, $routeParams, $window, $location){
+    var moreController = function($scope, $http, $timeout, $routeParams, $window, $location, nodeFilesService){
 
         var spin = function(action){
             if (action=="start"){
@@ -23,13 +23,11 @@ function maxLengthCheck(object) {
 
         $scope.phoneNumbr = /^\+((?:9[679]|8[035789]|6[789]|5[90]|42|3[578]|2[1-689])|9[0-58]|8[1246]|6[0-6]|5[1-8]|4[013-9]|3[0-469]|2[70]|7|1)(?:\W*\d){0,13}\d$/;
 
-        $scope.selected = { 'files': [],
-                            'folders' : {},
+        $scope.selected = { 'folders' : {},
                             'incubators' : {},
                             'sensors' : {}
                           };
 
-        $scope.selected_all = false;
         $scope.showOptions = true;
         $scope.options = [{name:"Browse / Download Files",
                             icon:"fa fa-folder-open",
@@ -111,87 +109,14 @@ function maxLengthCheck(object) {
         if ($routeParams.option != 'undefined'){
         $scope.$on('$viewContentLoaded',$scope.exec_option);
         }
-        ///Browse Functions
-
-
-        $scope.browse=function(folder){
-            folder = folder || "/null"
-            var prev_folder= folder.split("/");
-            prev_folder.pop();
-            $scope.prev_dir = prev_folder.join('/');
-            $http.get("/browse"+folder)
-                     .then(function(response) { var res = response.data;
-                        var filesObj =[];
-                        for (var key in res.files){
-                            var path = res.files[key].abs_path.split('/');
-                            var length = path.length;
-                            var size = bytesToSize(res.files[key].size)
-                            var file = {'device_id':path[length-4],
-                                    'device_name':path[length-3],
-                                    'exp_date':path[length-2],
-                                    'file':path[length-1],
-                                    'url':res.files[key].abs_path,
-                                    'size':size};
-
-                            filesObj.push(file);
-                        }
-                        $scope.files = res;
-                        $scope.filesObj = filesObj;
-                        $scope.abs_path = res.absolute_path;
-                //$scope.browse_table.clear();
-                //$scope.browse_table.rows.add(filesObj).draw();
-                //console.log($scope.filesObj);
-                     })
-        };
-        $scope.browse.download = function(){
-
-            if($scope.selected.files.length == 1){
-                $('#downloadModal').modal('show');
-                $scope.browse.download_url = '/download'+$scope.selected.files[0].name;
-                $scope.browse.show_download_panel = true;
-            }else{
-                $scope.browse.download_url ='';
-                var spinner= new Spinner(opts).spin();
-                var loadingContainer = document.getElementById('loading');
-                loadingContainer.appendChild(spinner.el);
-                $http.post('/request_download/files', data=$scope.selected)
-                     .then(function(response) { var res = response.data;
-                         $scope.browse.download_url = '/download'+res.url;
-                         spinner.stop();
-                         $scope.selected = {'files':[]};
-                         $('#downloadModal').modal('show');
-
-                     })
-            }
-        };
-        $scope.browse.remove_files = function(){
-            $http.post('/remove_files', data=$scope.selected)
-                 .then(function(response) { var res = response.data;
-                        $('#deleteModal').modal('hide');
-                        $scope.selected = {'files':[]};
-                        $scope.exec_option('browse');
-                 });
-            };
-
-        $scope.browse.toggleAll = function(){
-            if($scope.selected_all == false){
-
-                $scope.selected.files = angular.copy($scope.filesObj);
-                $scope.selected_all = true;
-                console.log($scope.selected);
-            }else {
-                $scope.selected.files = [];
-                $scope.selected_all = false;
-            }
-        };
-
-        var bytesToSize = function (bytes) {
-           if(bytes == 0) return '0 Byte';
-           var k = 1000;
-           var sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'];
-           var i = Math.floor(Math.log(bytes) / Math.log(k));
-           return (bytes / Math.pow(k, i)).toPrecision(3) + ' ' + sizes[i];
-}
+        /// Files on the node (Management -> Browse / Download Files).
+        // All the logic lives in nodeFilesService; these wrappers exist only where
+        // it needs this scope (to swap in a freshly loaded folder).
+        $scope.nf = nodeFilesService;
+        $scope.browse = function(root) { return nodeFilesService.load($scope, root); };
+        $scope.fbLoad = $scope.browse;
+        $scope.fbConfirmDelete = function() { return nodeFilesService.confirmDelete($scope); };
+        $scope.fbRemoveOther = function() { return nodeFilesService.removeOther($scope); };
 
 /// Node Management update
         $scope.nodeManagement = {};
@@ -362,6 +287,6 @@ function maxLengthCheck(object) {
 }
 
  angular.module('flyApp').controller('moreController',
-    ['$scope', '$http', '$timeout', '$routeParams', '$window', '$location', moreController]);
+    ['$scope', '$http', '$timeout', '$routeParams', '$window', '$location', 'nodeFilesService', moreController]);
 
 })()

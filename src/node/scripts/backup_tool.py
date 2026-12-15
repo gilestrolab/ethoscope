@@ -14,6 +14,7 @@ import bottle
 from ethoscope_node.backup.helpers import GenericBackupWrapper
 from ethoscope_node.backup.mysql import get_backup_path_from_database
 from ethoscope_node.utils.configuration import EthoscopeConfiguration
+from ethoscope_node.utils.paths import resolve_config_dir
 
 # Global variables
 app = bottle.Bottle()
@@ -181,6 +182,7 @@ def status():
                         "count": getattr(backup_status, "count", 0),
                         "synced": getattr(backup_status, "synced", {}),
                         "progress": getattr(backup_status, "progress", {}),
+                        "last_success": getattr(backup_status, "last_success", 0),
                         "data_duplication": getattr(
                             backup_status, "data_duplication", False
                         ),
@@ -271,7 +273,7 @@ def parse_arguments():
         "-c",
         "--configuration",
         dest="config_dir",
-        help="Path to configuration directory (default: /etc/ethoscope)",
+        help=f"Path to configuration directory (default: {resolve_config_dir()})",
     )
 
     (options, args) = parser.parse_args()

@@ -3,22 +3,26 @@ import glob
 import json
 import logging
 import os
+import signal
 import socket
 import subprocess
+import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from optparse import OptionParser
 
 import bottle
 import netifaces as ni
-from ethoclient import listenerIsAlive, send_command
+from ethoclient import STOP_TIMEOUT, listenerIsAlive, send_command
 from zeroconf import ServiceInfo, Zeroconf
 
 from ethoscope.control.record import ControlThreadVideoRecording
 from ethoscope.control.tracking import ControlThread
 from ethoscope.hardware.interfaces import interfaces
 from ethoscope.io.cache import DatabasesInfo
-from ethoscope.utils import pi
+from ethoscope.utils import pi, storage
 
 try:
     from cheroot.wsgi import Server as WSGIServer  # noqa: F401
@@ -43,6 +47,8 @@ update_machine_json_data = {}
 /data/databases/<id>                    GET     get a comprehensive list of available databases on the machine and their statuses
 /data/listfiles/<category>/<id>         GET     provides a list of files in the ethoscope data folders, that were either uploaded or generated (masks, videos, etc).
 /data/log/<id>                          GET     fetch the journalctl log
+/data/runs/<id>                         GET     list the run directories under results/ and videos/ with per-file size and mtime, plus disk usage
+/data/runs/<id>/remove                  POST    delete run directories the node has verified as backed up; refused unless the device is stopped
 
 /machine/<id>                           GET     information about the ethoscope that is not changing in time such as hardware specs and configuration parameters
 /module/<id>                            GET
@@ -232,6 +238,13 @@ def update_machine_info(id):
         raise WrongMachineID
 
     data = bottle.request.json
+    # Reason: clear first, as the tracking and recording handlers do. This dict
+    # is module-level, so without it every request also re-evaluates the fields
+    # of every earlier request. Most branches compare against the current state
+    # and so no-op, but "datetime" and "expand_rootfs" do not: once either had
+    # been sent, every later settings change would silently re-apply a stale
+    # system clock or re-run a filesystem expansion.
+    update_machine_json_data.clear()
     update_machine_json_data.update(data["machine_options"]["arguments"])
 
     if (
@@ -295,12 +308,6 @@ def update_machine_info(id):
         pi.loggingStatus(update_machine_json_data["remoteLogging"])
         haschanged = True
 
-    if "use_noir_tuning" in update_machine_json_data and update_machine_json_data[
-        "use_noir_tuning"
-    ] != machine_info.get("use_noir_tuning", True):
-        pi.set_noir_setting(update_machine_json_data["use_noir_tuning"])
-        haschanged = True
-
     if "has_light_hardware" in update_machine_json_data and update_machine_json_data[
         "has_light_hardware"
     ] != machine_info.get("has_light_hardware", False):
@@ -315,7 +322,7 @@ def update_machine_info(id):
 
     if "gain_setting" in update_machine_json_data and update_machine_json_data[
         "gain_setting"
-    ] != machine_info.get("gain_setting", 5.0):
+    ] != machine_info.get("gain_setting", pi.DEFAULT_CAMERA_GAIN):
         pi.set_gain_setting(float(update_machine_json_data["gain_setting"]))
         haschanged = True
 
@@ -333,7 +340,110 @@ def update_machine_info(id):
         tn = datetime.datetime.fromtimestamp(update_machine_json_data["datetime"])
         pi.set_datetime(tn)
 
+    if update_machine_json_data.get("software_update"):
+        # The device reboots by itself once updated, so the node must not send its
+        # own reboot (it would cut the update short): "self_reboot" tells it so.
+        threading.Thread(
+            target=_update_then_reboot,
+            args=(bottle.request.remote_addr,),
+            daemon=True,
+            name="update_then_reboot",
+        ).start()
+        return {"haschanged": True, "self_reboot": "after_update"}
+
     return {"haschanged": haschanged}
+
+
+UPDATER = "http://127.0.0.1:8888"
+
+
+def _http_json(url, timeout):
+    """GET ``url`` and decode its JSON answer."""
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def _update_then_reboot(node):
+    """
+    Update this device's software from the node, then reboot.
+
+    Reason: a rename only takes effect when the services restart, and a normal
+    update restarts them; done by the node, the update would bring the new
+    identity up before the reboot the rename needs, and the node's reboot to the
+    old id would then miss. Here the local update server updates with
+    ``then=reboot``, which reboots instead of restarting, after the install.
+
+    1. Ask the node to refresh its mirror from GitHub (best effort; the mirror is
+       also refreshed every 10 min).
+    2. Update through the local update server, which reboots when done.
+    3. If that cannot be done, reboot anyway, so the other settings apply.
+
+    Args:
+        node (str): Address of the node that sent the settings.
+    """
+    try:
+        _http_json(f"http://{node}:8888/bare/update", timeout=120)
+        logging.info("Node mirror refreshed before the software update")
+    except Exception as e:
+        logging.warning(f"Could not refresh the node's mirror, updating anyway: {e}")
+    try:
+        updater_id = _http_json(f"{UPDATER}/id", timeout=10)["id"]
+    except Exception as e:
+        logging.error(f"Update server unavailable, rebooting without updating: {e}")
+        subprocess.call("reboot")
+        return
+    try:
+        result = _http_json(
+            f"{UPDATER}/device/update/{updater_id}?then=reboot", timeout=900
+        )
+    except urllib.error.HTTPError as e:
+        # It refused the request (e.g. a wrong id), so it schedules no reboot.
+        logging.error(f"Update refused ({e}), rebooting without updating")
+        subprocess.call("reboot")
+        return
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, TimeoutError):
+            # Never reached it (e.g. connection refused): nothing will reboot.
+            logging.error(f"Update server gone ({e}), rebooting without updating")
+            subprocess.call("reboot")
+            return
+        logging.warning(f"No answer from the update ({e}); it reboots when it ends")
+        return
+    except Exception as e:
+        # Reason: no answer in time means it is still installing; it reboots when
+        # done, and rebooting here could cut the install short.
+        logging.warning(f"No answer from the update ({e}); it reboots when it ends")
+        return
+    if "error" in result:
+        logging.error(f"Software update failed, rebooting: {result['error']}")
+    else:
+        logging.info(
+            f"Software updated {result.get('old_commit')} -> "
+            f"{result.get('new_commit')}; rebooting"
+        )
+
+
+def _refused_command(id, action, result):
+    """
+    Report a command the listener refused, without inventing a status.
+
+    Args:
+        id (str): The machine id, to read the real state back with.
+        action (str): The command that was refused, for the log.
+        result (str): The listener's "ERROR: ..." reply.
+
+    Returns:
+        dict: The device's actual state, with the refusal attached.
+
+    A status of "stopped" used to be hardcoded here. That was near enough while
+    the only refusals were genuine start failures, but a device that declines a
+    second start *because it is already busy* is the opposite of stopped, and
+    the node would have drawn a running experiment as idle.
+    """
+    logging.error(f"{action} command failed: {result}")
+    response = info(id)
+    response["error"] = result
+    return response
 
 
 @api.post("/controls/<id>/<action>")
@@ -348,13 +458,12 @@ def controls(id, action):
         tracking_json_data.update(data)
         result = send_command(action, tracking_json_data)
         if isinstance(result, str) and result.startswith("ERROR:"):
-            logging.error(f"Start command failed: {result}")
-            return {"error": result, "status": "stopped", "id": _MACHINE_ID}
+            return _refused_command(id, "Start", result)
         return info(id)
 
     elif action in ["stop", "close", "poweroff", "reboot", "restart"]:
 
-        send_command("stop")
+        send_command("stop", timeout=STOP_TIMEOUT)
 
         if action == "close":
             close()
@@ -382,14 +491,35 @@ def controls(id, action):
         recording_json_data.update(data)
         result = send_command(action, recording_json_data)
         if isinstance(result, str) and result.startswith("ERROR:"):
-            logging.error(f"{action} command failed: {result}")
-            return {"error": result, "status": "stopped", "id": _MACHINE_ID}
+            return _refused_command(id, action, result)
+        return info(id)
+
+    elif action == "set_autostop":
+        # Reschedule or cancel the automatic stop of a run already under way, without
+        # restarting it. Body is optional: {"duration": "DD:HH:MM"} counted from now,
+        # {"stop_at": <timestamp or date>}, or nothing at all to cancel.
+        data = bottle.request.json or {}
+        result = send_command(action, data)
+        if isinstance(result, str):
+            # Either a refusal, or a stop time that could not be read. Both are the
+            # user's to fix, so report them rather than the generic 500.
+            message = result.removeprefix("ERROR: ")
+            logging.error(f"set_autostop failed: {message}")
+            response = info(id)
+            response["error"] = message
+            return response
         return info(id)
 
     elif action == "test_module":
         logging.info("Sending a test command to the connected module.")
-        interfaces.getModuleCapabilities(test=True)
-        return info(id)
+        # Report whether the command actually reached the module. The result was
+        # previously discarded, so the UI showed "success" for any HTTP 200 —
+        # including a serial write that failed or a module advertising no test
+        # command at all, which is the opposite of what a bench test is for.
+        module = interfaces.getModuleCapabilities(test=True)
+        response = info(id)
+        response["module_test"] = module.get("test", "Not attempted")
+        return response
 
     elif action == "firmware_status":
         from ethoscope.hardware.interfaces.firmware import get_firmware_status
@@ -508,10 +638,20 @@ def get_machine_info(id):
     except Exception:
         machine_info["remoteLogging"] = False
 
+    # NoIR tuning is unconditional (an ethoscope has no other kind of camera), so
+    # what matters is not whether it is enabled but which file the sensor needs
+    # and which one the camera actually loaded. "DEFAULT" means it fell back to
+    # libcamera's colour tuning and this device's auto-exposure is not comparable
+    # with a correctly tuned one.
     try:
-        machine_info["use_noir_tuning"] = pi.get_noir_setting()
+        machine_info["camera_tuning_expected"] = pi.get_camera_tuning_file()
     except Exception:
-        machine_info["use_noir_tuning"] = True
+        machine_info["camera_tuning_expected"] = None
+
+    try:
+        machine_info["camera_tuning_loaded"] = pi.get_camera_tuning_status()
+    except Exception:
+        machine_info["camera_tuning_loaded"] = None
 
     try:
         machine_info["maxfps_setting"] = pi.get_maxfps_setting()
@@ -521,7 +661,7 @@ def get_machine_info(id):
     try:
         machine_info["gain_setting"] = pi.get_gain_setting()
     except Exception:
-        machine_info["gain_setting"] = 5.0
+        machine_info["gain_setting"] = pi.DEFAULT_CAMERA_GAIN
 
     machine_info["SD_CARD_AGE"] = pi.get_SD_CARD_AGE()
     machine_info["partitions"] = pi.get_partition_info()
@@ -549,6 +689,52 @@ def connectedModule(id):
 
     else:
         return interfaces.getModuleCapabilities(test=False)
+
+
+def _exit_on_sigterm(signum, frame):
+    """
+    Turn systemd's SIGTERM into SystemExit, so the server's cleanup runs.
+
+    Reason: at reboot and poweroff systemd stops this service with SIGTERM, which
+    killed the process before ``main``'s finally could unregister the mDNS
+    service. Without that goodbye the node's zeroconf cache kept the old records
+    and did not notice the device coming back.
+    """
+    raise SystemExit(0)
+
+
+def _light_daemon_state():
+    """
+    Ask the light daemon what it is driving and whether the LED can dim.
+
+    Reason: the schedule file only says what the LED should do. On an SD image
+    without PWM (no pigpio, and an LED pin without hardware PWM) the daemon can only
+    switch the LED fully on or off, at 50 % or more, so a schedule asking for 40 %
+    kept the LED dark while the node showed it on.
+
+    Returns:
+        dict: ``pwm`` (the LED can dim), ``backend``, ``level`` (0-100, as driven)
+        and ``led_on`` (whether the LED is actually lit); empty if the daemon does
+        not answer, so the schedule-based values stand.
+    """
+    from ethoscope.hardware.interfaces.light_daemon import (
+        LightDaemonClient,
+        PinctrlBackend,
+    )
+
+    try:
+        status = LightDaemonClient(timeout=0.5).status()
+    except Exception as e:
+        logging.debug("Light daemon status unavailable: %s", e)
+        return {}
+    pwm = bool(status.get("fade_supported"))
+    level = int(status.get("led") or 0)
+    return {
+        "pwm": pwm,
+        "backend": status.get("backend"),
+        "level": level,
+        "led_on": level > 0 if pwm else level >= PinctrlBackend.ON_AT_PCT,
+    }
 
 
 @api.get("/data/<id>")
@@ -661,6 +847,8 @@ def info(id):
                     period_minutes=light_info["period_minutes"],
                     anchor=light_info["anchor"],
                 )
+        if light_info["hardware"]:
+            light_info.update(_light_daemon_state())
     except Exception as e:
         logging.debug("Could not read light schedule: %s", e)
 
@@ -693,6 +881,49 @@ def databases_info(id):
         raise WrongMachineID
 
     return DB_INFO.get_databases_info()
+
+
+@api.get("/data/runs/<id>")
+@error_decorator
+def list_run_data(id):
+    """
+    Lists the run directories under results/ and videos/ with the size and mtime of
+    every file, so the node can check each one against its own rsync copy, plus the
+    usage of the partition holding the data.
+    """
+    if id != _MACHINE_ID:
+        raise WrongMachineID
+
+    listing = storage.list_runs(_DATA_ROOTS)
+    listing["disk"] = pi.get_partition_info(_ETHOSCOPE_DIR)
+    return listing
+
+
+@api.post("/data/runs/<id>/remove")
+@error_decorator
+def remove_run_data(id):
+    """
+    Deletes the run directories named in the JSON body ``{"runs": [...]}``.
+
+    The node only asks for runs it has verified as backed up; this end keeps the
+    device safe regardless: nothing is deleted unless the device is stopped, the run
+    holding the database in use is refused, and every path must be a well-formed run
+    directory under results/ or videos/ (see ``ethoscope.utils.storage``).
+    """
+    if id != _MACHINE_ID:
+        raise WrongMachineID
+
+    info = send_command("info")
+    status = info.get("status") if isinstance(info, dict) else "unreachable"
+    if status != "stopped":
+        return {"error": f"Refusing to delete data while the device is {status}"}
+
+    data = bottle.request.json or {}
+    result = storage.remove_runs(
+        data.get("runs", []), _DATA_ROOTS, protected=[info.get("sqlite_source_path")]
+    )
+    result["disk"] = pi.get_partition_info(_ETHOSCOPE_DIR)
+    return result
 
 
 def _inject_roi_template_options(tracking_options):
@@ -897,33 +1128,24 @@ def user_options(id):
                             "default": machine_info["machine-number"],
                             "requires_reboot": True,
                         },
-                        {
-                            "type": "number",
-                            "name": "maxfps_setting",
-                            "description": "Maximum camera FPS (frames per second)",
-                            "default": machine_info.get("maxfps_setting", 5),
-                            "min": 1,
-                            "max": 30,
-                            "step": 1,
-                            "requires_reboot": False,
-                        },
-                        {
-                            "type": "number",
-                            "name": "gain_setting",
-                            "description": "Camera gain (lower values reduce noise artifacts for better tracking)",
-                            "default": machine_info.get("gain_setting", 5.0),
-                            "min": 1.0,
-                            "max": 16.0,
-                            "step": 0.1,
-                            "requires_reboot": False,
-                        },
-                        {
-                            "type": "boolean",
-                            "name": "use_noir_tuning",
-                            "description": "Use NoIR tuning for cameras with IR pass-through filters",
-                            "default": machine_info.get("use_noir_tuning", True),
-                            "requires_reboot": False,
-                        },
+                        # maxfps_setting and gain_setting are deliberately not
+                        # offered here. Both silently change what the recording
+                        # measures rather than how it is presented, and neither
+                        # has a value a user should be picking per-run:
+                        #
+                        #   * gain sets the sensor noise floor, and sleep scoring
+                        #     is a max-velocity-per-bin statistic, so raising it
+                        #     converts noise into phantom movement and erases
+                        #     sleep. pi.DEFAULT_CAMERA_GAIN is the measured
+                        #     optimum - the lowest gain that still detects ROIs.
+                        #   * maxfps_setting sets dt, and the movement statistic
+                        #     is a displacement divided by dt, so runs made at
+                        #     different caps are not comparable to each other.
+                        #
+                        # Both remain settable through the update_machine API and
+                        # through /etc/ethoscope/{gain,maxfps}_setting for
+                        # deliberate calibration work; they are simply no longer
+                        # one mis-click away in the UI. See #222.
                         {
                             "type": "boolean",
                             "name": "has_light_hardware",
@@ -949,8 +1171,37 @@ def user_options(id):
                             "type": "boolean",
                             "name": "expand_rootfs",
                             "description": "Expand root filesystem to use full SD card space",
-                            "default": False,
+                            # On by default for a device still called ETHOSCOPE_000,
+                            # i.e. one straight off the image that has never been
+                            # given a number. Expanding is the one thing every new
+                            # device needs and the one thing nobody remembers to
+                            # tick, and the reboot it asks for is the same reboot
+                            # the rename already needs. Once the device has a
+                            # number the toggle goes back to being opt-in, so a
+                            # later settings change never re-runs it unasked.
+                            # pi.expand_rootfs() is a no-op when the root partition
+                            # already fills the disk, so leaving it on costs
+                            # nothing on a card that was expanded by other means.
+                            "default": machine_info["machine-number"] == 0,
                             "requires_reboot": True,
+                            # This one asks the device to DO something rather than
+                            # describing a state it holds, so its default is a
+                            # recommendation, not the current setting. The node uses
+                            # the distinction to work out whether the pending edit
+                            # needs a reboot: a state counts once it differs from the
+                            # default, an action counts whenever it is on.
+                            "is_action": True,
+                        },
+                        {
+                            "type": "boolean",
+                            "name": "software_update",
+                            "description": "Update the software before rebooting (the device reboots by itself once updated)",
+                            # On by default for a fresh card, like expand_rootfs: a
+                            # card renamed for the first time should come back
+                            # renamed and up to date. See _update_then_reboot.
+                            "default": machine_info["machine-number"] == 0,
+                            "requires_reboot": True,
+                            "is_action": True,
                         },
                         {
                             "type": "boolean",
@@ -1068,7 +1319,7 @@ if __name__ == "__main__":
         action="store_true",
     )
 
-    (options, args) = parser.parse_args()
+    options, args = parser.parse_args()
     option_dict = vars(options)
 
     PORT = option_dict["port"]
@@ -1088,6 +1339,8 @@ if __name__ == "__main__":
     _ETHOSCOPE_VIDEOS_DIR = os.path.join(_ETHOSCOPE_DIR, "videos")
     _ETHOSCOPE_TRACKING_DIR = os.path.join(_ETHOSCOPE_DIR, "results")
     _ETHOSCOPE_CACHE_DIR = os.path.join(_ETHOSCOPE_DIR, "cache")
+    # The two trees that hold run directories; see ethoscope.utils.storage.
+    _DATA_ROOTS = {"results": _ETHOSCOPE_TRACKING_DIR, "videos": _ETHOSCOPE_VIDEOS_DIR}
 
     if not listenerIsAlive():
         logging.error(
@@ -1111,6 +1364,7 @@ if __name__ == "__main__":
         ethoscope = commandingThread(ethoscope_info)
         ethoscope.start()
 
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     try:
         # Register the ethoscope using zeroconf so that the node knows about it.
         hostname = socket.gethostname()

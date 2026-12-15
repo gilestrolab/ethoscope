@@ -5,11 +5,56 @@ import traceback
 
 from git import GitCommandError, Remote, Repo
 
+# Seconds a fetch of the bare repository from its upstream may take before it is
+# killed. Reason: the update server holds its git lock for the whole fetch, so a fetch
+# stuck on a dead connection would otherwise stall every request that touches git.
+FETCH_TIMEOUT = 300
+
 
 class DeviceUpdateError(Exception):
     """Custom exception raised when device updates fail."""
 
     pass
+
+
+def ensure_fetch_refspec(repo: Repo, remote_name: str = "origin") -> bool:
+    """
+    Ensure `remote.<remote_name>.fetch` maps every remote head to a tracking ref.
+
+    Without this config entry `git fetch` still exits 0 but updates nothing under
+    refs/remotes/, leaving the tracking refs frozen at whatever they last were. Any
+    comparison against them then silently reports stale information.
+
+    :param repo: The repository whose config should be checked.
+    :param remote_name: Name of the remote to configure (default is 'origin').
+
+    Returns:
+        bool: True if the refspec was already correct, False if it had to be added.
+
+    Raises:
+        Exception: propagated from git if the config could not be read or written.
+    """
+    wanted = f"+refs/heads/*:refs/remotes/{remote_name}/*"
+
+    fetch_refspecs = None
+    try:
+        fetch_refspecs = repo.config_reader().get_value(
+            f'remote "{remote_name}"', "fetch", default=None
+        )
+    except Exception as e:
+        # Handle cases where 'fetch' option might not exist at all
+        logging.debug(f"'fetch' option not found for remote '{remote_name}': {e}")
+
+    if fetch_refspecs and wanted in str(fetch_refspecs):
+        logging.debug(f"Fetch refspec for remote '{remote_name}' is already set.")
+        return True
+
+    logging.info(
+        f"Fetch refspec for remote '{remote_name}' is missing or narrowed "
+        f"({fetch_refspecs!r}); setting it to '{wanted}'."
+    )
+    repo.config_writer().set_value(f'remote "{remote_name}"', "fetch", wanted).release()
+    return False
 
 
 class DeviceUpdater:
@@ -61,6 +106,16 @@ class DeviceUpdater:
                 f"Remote '{self._remote_name}' not found in the repository."
             ) from None
 
+        # A missing fetch refspec does not stop the device from working, so repair it
+        # if we can and carry on if we cannot.
+        try:
+            ensure_fetch_refspec(self._working_repo, self._remote_name)
+        except Exception as e:
+            logging.warning(
+                f"Could not repair the fetch refspec for remote "
+                f"'{self._remote_name}': {e}"
+            )
+
     def get_local_and_origin_commits(self) -> tuple[Repo.commit, Repo.commit]:
         """
         Retrieves the latest commits from the local repository and the origin.
@@ -68,10 +123,27 @@ class DeviceUpdater:
         :return: A tuple containing the local commit and the origin commit.
         """
         try:
-            self._remote.fetch()
+            active_branch = str(self._working_repo.active_branch)
+
+            # Reason: a bare `fetch()` relies on remote.<name>.fetch being configured.
+            # Where it is missing the fetch still succeeds but never writes
+            # refs/remotes/<remote>/<branch>, so that ref stays frozen -- often at the
+            # very commit HEAD is on -- and the device ends up comparing itself against
+            # a stale mirror of itself and reporting that it is up to date forever.
+            # An explicit refspec both refreshes the tracking ref and hands back the
+            # commit that was actually fetched.
+            refspec = (
+                f"+refs/heads/{active_branch}:"
+                f"refs/remotes/{self._remote_name}/{active_branch}"
+            )
+            fetch_info = self._remote.fetch(refspec=refspec)
+
             local_commit = self._working_repo.commit()
-            active_branch = self._working_repo.active_branch
-            origin_commit = self._remote.refs[str(active_branch)].commit
+            origin_commit = (
+                fetch_info[0].commit
+                if fetch_info
+                else self._remote.refs[active_branch].commit
+            )
             logging.debug(
                 f"Local commit: {local_commit.hexsha}, Origin commit: {origin_commit.hexsha}"
             )
@@ -174,8 +246,22 @@ class DeviceUpdater:
             raise DeviceUpdateError("Branch name must be a string.")
 
         try:
+            # Reason: the branch may have been created remotely after this device last
+            # fetched (e.g. a brand-new branch). Without fetching first, `git checkout`
+            # fails with "pathspec did not match any file(s) known to git". Fetching also
+            # lets us land on the remote tip rather than a stale local branch.
+            logging.info(f"Fetching latest refs before switching to branch '{branch}'.")
+            self._remote.fetch(prune=True)
+
             logging.info(f"Checking out branch '{branch}'.")
-            self._working_repo.git.checkout(branch)
+            remote_ref = f"{self._remote_name}/{branch}"
+            if any(ref.name == remote_ref for ref in self._remote.refs):
+                # `checkout -B` creates the local branch (or resets an existing/stale one)
+                # to the remote-tracking ref, so devices always land on the branch's tip.
+                self._working_repo.git.checkout("-B", branch, remote_ref)
+            else:
+                # Fall back to a plain checkout for purely local branches.
+                self._working_repo.git.checkout(branch)
             logging.info(f"Switched to branch '{branch}'.")
         except GitCommandError as e:
             logging.error(f"Failed to checkout branch '{branch}': {e}")
@@ -317,37 +403,7 @@ class BareRepoUpdater:
         This is crucial for bare repositories to properly fetch all branches.
         """
         try:
-            # Check if the fetch refspec is already set
-            fetch_refspecs = None
-            try:
-                fetch_refspecs = self._working_repo.config_reader().get_value(
-                    f'remote "{self._remote_name}"', "fetch", default=None
-                )
-            except Exception as e:
-                # Handle cases where 'fetch' option might not exist at all
-                logging.debug(
-                    f"'fetch' option not found for remote '{self._remote_name}': {e}"
-                )
-
-            if (
-                fetch_refspecs
-                and "+refs/heads/*:refs/remotes/origin/*" in fetch_refspecs
-            ):
-                logging.info(
-                    f"Fetch refspec for remote '{self._remote_name}' is already set."
-                )
-                return
-
-            # If not set, add it
-            logging.info(f"Adding fetch refspec for remote '{self._remote_name}'.")
-            self._working_repo.config_writer().set_value(
-                f'remote "{self._remote_name}"',
-                "fetch",
-                "+refs/heads/*:refs/remotes/origin/*",
-            ).release()
-            logging.info(
-                f"Successfully added fetch refspec for remote '{self._remote_name}'."
-            )
+            ensure_fetch_refspec(self._working_repo, self._remote_name)
         except Exception as e:
             logging.error(
                 f"Failed to ensure fetch refspec for remote '{self._remote_name}': {e}"
@@ -496,7 +552,7 @@ class BareRepoUpdater:
             logging.info(
                 f"Attempting to fetch from remote '{self._remote_name}' with prune=True."
             )
-            self._remote.fetch(prune=True)
+            self._remote.fetch(prune=True, kill_after_timeout=FETCH_TIMEOUT)
             logging.info("Fetch operation completed.")
         except GitCommandError as e:
             logging.error(f"Failed to fetch all remote branches: {e}")
@@ -513,12 +569,12 @@ class BareRepoUpdater:
         # After fetching, all remote-tracking branches are up-to-date in the bare repo's refs.
         # For bare repositories, we also need to update the local branches to match remote ones.
         for remote_ref in self._remote.refs:
-            # We are interested in actual branches, not HEAD or other special refs
-            if (
-                remote_ref.name.startswith(f"{self._remote_name}/")
-                and remote_ref.name.count("/") == 1
-            ):
-                branch_name = remote_ref.name.split("/", 1)[1]
+            # We are interested in actual branches, not HEAD or other special refs.
+            # `remote_head` strips the remote prefix regardless of how many slashes
+            # the branch name itself contains, so namespaced branches such as
+            # 'fix/222' survive here (a naive count("/") == 1 check would drop them).
+            branch_name = remote_ref.remote_head
+            if branch_name != "HEAD":
 
                 try:
                     # Update local branch to match remote branch in bare repository
@@ -580,6 +636,79 @@ class BareRepoUpdater:
         # Update all visible branches after discovery attempt
         return self.update_all_visible_branches()
 
+    def branch_tip(self, branch: str):
+        """
+        The commit a device would land on if it pulled `branch` from this node.
+
+        :param branch: Branch name, e.g. 'dev'.
+
+        Returns:
+            git.Commit | None: the branch head, or None if this repo has no such branch.
+        """
+        try:
+            return self._working_repo.commit(branch)
+        except Exception:
+            logging.debug(f"Branch '{branch}' is not known to the bare repository.")
+            return None
+
+    def is_current(
+        self, commit_sha: str, branch: str, monitored_paths: list[str] | None = None
+    ) -> tuple[bool | None, object]:
+        """
+        Judge, from this repository, whether a device sitting on `commit_sha` is current.
+
+        A device's own verdict cannot be trusted. One whose fetch refspec is broken
+        compares its HEAD against a tracking ref that never refreshes, reports itself
+        up to date forever, and is therefore never offered the update that would repair
+        it -- the fault suppresses its own fix. What the device reports as its HEAD is
+        reliable; what it concludes from it is not, so the conclusion is drawn here
+        instead. This repo is also exactly what the device pulls from, which makes it
+        the right yardstick rather than merely a convenient one.
+
+        :param commit_sha: the commit the device says it is on.
+        :param branch: the branch the device tracks.
+        :param monitored_paths: only changes under these paths count as needing an
+            update; None means any change counts.
+
+        Returns:
+            tuple: (up_to_date, tip_commit). up_to_date is None when the question
+            cannot be answered here -- an unknown branch, or a commit this repository
+            has never seen.
+        """
+        tip = self.branch_tip(branch)
+        if tip is None:
+            return None, None
+
+        try:
+            # Reason: `commit()` builds a lazy object and happily accepts a sha that
+            # does not exist, so ask git to verify it before drawing any conclusion --
+            # otherwise an unknown commit surfaces as a crash inside the diff below.
+            self._working_repo.git.rev_parse(f"{commit_sha}^{{commit}}", verify=True)
+            local = self._working_repo.commit(commit_sha)
+
+            if local.hexsha == tip.hexsha:
+                return True, tip
+
+            if not monitored_paths:
+                return False, tip
+
+            diffs = local.diff(tip)
+        except Exception:
+            logging.warning(
+                f"Commit {commit_sha} could not be compared against '{branch}' in the "
+                "bare repository; leaving the device's own verdict alone."
+            )
+            return None, tip
+
+        for diff_item in diffs:
+            for path in (diff_item.a_path, diff_item.b_path):
+                if path and any(
+                    path == mp or path.startswith(mp + "/") for mp in monitored_paths
+                ):
+                    return False, tip
+
+        return True, tip
+
     def fetch_all_refs(self) -> None:
         """
         Fetches all references from the remote repository to discover new branches.
@@ -589,7 +718,12 @@ class BareRepoUpdater:
         try:
             logging.debug(f"Fetching all references from remote '{self._remote_name}'.")
             # Using refspec to fetch all branches
-            self._working_repo.git.fetch(self._remote_name, "--prune", "--all")
+            self._working_repo.git.fetch(
+                self._remote_name,
+                "--prune",
+                "--all",
+                kill_after_timeout=FETCH_TIMEOUT,
+            )
             logging.debug("All references fetched successfully.")
         except GitCommandError as e:
             logging.error(

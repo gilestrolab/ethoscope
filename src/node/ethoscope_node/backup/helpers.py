@@ -61,6 +61,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -73,20 +74,34 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ethoscope_node.backup.mysql import DBNotReadyError, MySQLdbToSQLite
-from ethoscope_node.utils.configuration import ensure_ssh_keys
+from ethoscope_node.utils.configuration import get_ssh_key_paths
+from ethoscope_node.utils.network import open_http_url
+from ethoscope_node.utils.retention import backup_excludes, write_exclude_file
 from ethoscope_node.utils.video_helpers import list_local_video_files
 
+# A table name is the one part of a query that cannot be bound as a parameter,
+# so counting rows per table means interpolating an identifier read back out of
+# the database file. The files are written by ethoscopes, but they arrive over
+# the network and are opened here without ever being validated, so accept only
+# the shape a real table name has and skip anything else.
+_SAFE_TABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-def get_sqlite_table_counts(backup_path: str) -> dict[str, int]:
+
+def get_sqlite_table_counts(
+    backup_path: str, logger: logging.Logger | None = None, prefix: str = ""
+) -> dict[str, int]:
     """
     Utility function to get row counts for all tables in a SQLite database file.
 
     Args:
         backup_path: Path to the SQLite database file
+        logger: Logger for warnings. Defaults to the root logger.
+        prefix: String prepended to warnings, used by callers that log per device.
 
     Returns:
         Dictionary mapping table names to row counts
     """
+    log = logger or logging.getLogger()
     table_counts = {}
     try:
         with sqlite3.connect(backup_path) as conn:
@@ -98,16 +113,27 @@ def get_sqlite_table_counts(backup_path: str) -> dict[str, int]:
 
             # Get row count for each table
             for table in tables:
+                if not _SAFE_TABLE_NAME.match(table):
+                    log.warning(
+                        f"{prefix}Skipping table with an unexpected name: {table!r}"
+                    )
+                    continue
                 try:
-                    cursor.execute(f"SELECT COUNT(*) FROM `{table}`")
+                    # Safe to interpolate, so B608 is suppressed below: an
+                    # identifier cannot be bound as a parameter, and `table` is
+                    # matched against _SAFE_TABLE_NAME just above and quoted,
+                    # so nothing but a plain identifier can reach SQLite. The
+                    # suppression is unqualified because naming the test makes
+                    # bandit misattribute it and warn on every run.
+                    cursor.execute(f'SELECT COUNT(*) FROM "{table}"')  # nosec
                     count = cursor.fetchone()[0]
                     table_counts[table] = count
                 except sqlite3.Error as e:
-                    logging.warning(f"Could not get count for table {table}: {e}")
+                    log.warning(f"{prefix}Could not get count for table {table}: {e}")
                     table_counts[table] = 0
 
     except sqlite3.Error as e:
-        logging.warning(f"Failed to read backup database {backup_path}: {e}")
+        log.warning(f"{prefix}Failed to read backup database {backup_path}: {e}")
 
     return table_counts
 
@@ -172,6 +198,9 @@ class BackupStatus:
     synced: dict = None
     progress: dict = None
     metadata: dict = None
+    # Reason: started/ended describe the latest job, failed or not; a failure must
+    # not erase when the device's data was last secured.
+    last_success: int = 0
 
     def __post_init__(self):
         if self.synced is None:
@@ -300,6 +329,19 @@ class BaseBackupClass:
         self._ip = device_info.get("ip", "")
         self._results_dir = results_dir
         self._logger = logging.getLogger(f"{self.__class__.__name__}_{self._device_id}")
+        # The subprocess (Popen) this job is running, so that a stop can end it
+        self._process = None
+
+    def terminate(self) -> None:
+        """
+        End the subprocess this job is running, if any.
+
+        Reason: under Docker only the main process receives SIGTERM, and a running
+        rsync holds its job, which holds the interpreter's exit.
+        """
+        process = self._process
+        if process is not None and process.poll() is None:
+            process.terminate()
 
     def _yield_status(self, status: str, message: str) -> str:
         """Helper method to yield consistent status messages."""
@@ -667,33 +709,13 @@ class BackupClass(BaseBackupClass):
         Returns:
             Dictionary mapping table names to row counts
         """
-        table_counts = {}
-        try:
-            with sqlite3.connect(backup_path) as conn:
-                cursor = conn.cursor()
-
-                # Get all table names
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-                tables = [row[0] for row in cursor.fetchall()]
-
-                # Get row count for each table
-                for table in tables:
-                    try:
-                        cursor.execute(f"SELECT COUNT(*) FROM `{table}`")
-                        count = cursor.fetchone()[0]
-                        table_counts[table] = count
-                    except sqlite3.Error as e:
-                        self._logger.warning(
-                            f"[{self._device_id}] Could not get count for table {table}: {e}"
-                        )
-                        table_counts[table] = 0
-
-        except sqlite3.Error as e:
-            self._logger.warning(
-                f"[{self._device_id}] Failed to read backup database {backup_path}: {e}"
-            )
-
-        return table_counts
+        # The module-level function of the same name holds the implementation -
+        # this was a verbatim copy of it, differing only in which logger the
+        # warnings went to. Passing the logger and the device prefix keeps the
+        # log lines identical to what they were.
+        return get_sqlite_table_counts(
+            backup_path, logger=self._logger, prefix=f"[{self._device_id}] "
+        )
 
     def check_sync_status(self) -> dict:
         """Check synchronization status of the database backup."""
@@ -781,7 +803,7 @@ class VideoBackupClass(BaseBackupClass):
             os.makedirs(destination_dir, exist_ok=True)
 
             # Get SSH key path for authentication
-            private_key_path, _ = ensure_ssh_keys()
+            private_key_path, _ = get_ssh_key_paths()
 
             rsync_source = f"ethoscope@{device_ip}:{source_dir}/"
             rsync_command = [
@@ -903,7 +925,7 @@ class VideoBackupClass(BaseBackupClass):
                 f"[{self._device_id}] Requesting video list from: {video_list_url}"
             )
 
-            with urllib.request.urlopen(
+            with open_http_url(
                 video_list_url, timeout=self.REQUEST_TIMEOUT
             ) as response:
                 video_data = json.load(response)
@@ -1048,7 +1070,7 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
             )
 
             # Get SSH key path for authentication
-            private_key_path, _ = ensure_ssh_keys()
+            private_key_path, _ = get_ssh_key_paths()
 
             total_operations = len(backup_types)
             completed_operations = 0
@@ -1138,9 +1160,22 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
         import re
         import subprocess
 
+        exclude_file = None
         try:
             # Ensure destination directory exists
             os.makedirs(destination_dir, exist_ok=True)
+
+            # Reason: rsync keeps no state, so whatever the node removed on purpose
+            # (runs with a .pruned.json, chunks a merged video's list holds) would be
+            # copied straight back from any ethoscope that still has it.
+            removed = backup_excludes(destination_dir)
+            exclude_file = write_exclude_file(removed)
+            exclude_args = [f"--exclude-from={exclude_file}"] if exclude_file else []
+            if removed:
+                self._logger.info(
+                    f"[{self._device_id}] {operation_name}: skipping "
+                    f"{len(removed)} run(s)/chunk(s) removed on the node"
+                )
 
             # Construct rsync command with enhanced verbosity for file size capture
             rsync_source = f"ethoscope@{self._ip}:{source_dir}"
@@ -1154,6 +1189,7 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
                 "--exclude=*.db-shm",  # exclude SQLite shared memory files (temporary)
                 "--exclude=*.db-wal",  # exclude SQLite write-ahead log files (temporary)
                 "--exclude=*.db-journal",  # exclude SQLite rollback journal files (temporary)
+                *exclude_args,  # removed on the node on purpose (see above)
                 "--timeout=300",  # 5 minute timeout
                 "-e",
                 f"ssh -i {private_key_path} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",  # SSH key authentication
@@ -1177,6 +1213,7 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
                 universal_newlines=True,
                 bufsize=1,
             )
+            self._process = process
 
             files_transferred = 0
             current_file = ""
@@ -1356,6 +1393,17 @@ class UnifiedRsyncBackupClass(BaseBackupClass):
             self._logger.error(f"[{self._device_id}] Full traceback:", exc_info=True)
             yield self._yield_status("error", error_msg)
             return False
+
+        finally:
+            # Reason: when the service stops, this generator is closed mid-transfer;
+            # the rsync must not outlive it.
+            self.terminate()
+            self._process = None
+            if exclude_file:
+                try:
+                    os.unlink(exclude_file)
+                except OSError:
+                    pass
 
     def _checkpoint_sqlite_databases(
         self, private_key_path: str, source_dir: str = "/ethoscope_data/results/"
@@ -1643,6 +1691,13 @@ class GenericBackupWrapper(threading.Thread):
         # Backup cycle tracking
         self._cycle_count = 0
         self._last_cycle_start = None
+        self._next_cycle_at = 0  # epoch of the next cycle; 0 while one is running
+
+        # Each device's most recent job. Reason: a job outlives the wait in a cycle
+        # (a recording crossing a weak WiFi link takes hours), and starting another
+        # meanwhile set several rsyncs copying the same chunks over the same link
+        # (four at once from ETHOSCOPE_361, 2026-10-03), each slowing the others.
+        self._inflight: dict[str, concurrent.futures.Future] = {}
 
         # Remove retry throttling - incremental backups are safe to run frequently
 
@@ -1729,7 +1784,7 @@ class GenericBackupWrapper(threading.Thread):
             req = urllib.request.Request(
                 url, headers={"Content-Type": "application/json"}
             )
-            with urllib.request.urlopen(
+            with open_http_url(
                 req, timeout=self.DEFAULT_DEVICE_SCAN_TIMEOUT
             ) as response:
                 self._logger.info(
@@ -1910,7 +1965,13 @@ class GenericBackupWrapper(threading.Thread):
         """Execute backup job and track progress using new comprehensive device data."""
         try:
             backup_success = True
-            for message in backup_job.backup():
+            messages = backup_job.backup()
+            for message in messages:
+                if self._stop_event.is_set():
+                    # Reason: a backup announces each step before it starts that
+                    # step's ssh or rsync, so closing it here starts nothing more.
+                    messages.close()
+                    return False
                 with self._lock:
                     progress_data = json.loads(message)
 
@@ -1985,6 +2046,7 @@ class GenericBackupWrapper(threading.Thread):
 
             # Update final progress status
             if success:
+                status.last_success = status.ended
                 # Update progress with success status while preserving device data
                 current_progress = status.progress.copy()
                 current_progress.update(
@@ -2057,6 +2119,7 @@ class GenericBackupWrapper(threading.Thread):
                     cycle_start_time = time.time()
                     self._cycle_count += 1
                     self._last_cycle_start = cycle_start_time
+                    self._next_cycle_at = 0
 
                     logging.info(f"=== Starting backup cycle #{self._cycle_count} ===")
                     self._logger.info(
@@ -2112,9 +2175,7 @@ class GenericBackupWrapper(threading.Thread):
                     # Health monitoring and adaptive behavior
                     if not self._stop_event.is_set():
                         # Adaptive wait time based on recent failures
-                        wait_time = self._calculate_adaptive_wait_time(
-                            consecutive_failures
-                        )
+                        wait_time = self._schedule_next_cycle(consecutive_failures)
 
                         self._logger.info(
                             f"Backup cycle #{self._cycle_count} complete. Waiting {wait_time}s until next cycle..."
@@ -2188,6 +2249,35 @@ class GenericBackupWrapper(threading.Thread):
 
             # Always re-raise to be handled by the main loop's error handling
             raise
+
+    def _schedule_next_cycle(self, consecutive_failures: int) -> int:
+        """
+        Pick the wait before the next cycle and record when that cycle will start.
+
+        Args:
+            consecutive_failures (int): Cycles that have failed in a row.
+
+        Returns:
+            int: Seconds to wait before the next cycle.
+        """
+        wait_time = self._calculate_adaptive_wait_time(consecutive_failures)
+        self._next_cycle_at = int(time.time() + wait_time)
+        return wait_time
+
+    def get_cycle_info(self) -> dict:
+        """
+        Describe the backup cycle: how often it runs, when it last began, when next.
+
+        Returns:
+            dict: ``interval`` in seconds, ``count`` of cycles run, and the epochs
+            ``last_started`` and ``next_at`` (``next_at`` is 0 while a cycle runs).
+        """
+        return {
+            "interval": self._backup_interval,
+            "count": self._cycle_count,
+            "last_started": int(self._last_cycle_start or 0),
+            "next_at": self._next_cycle_at,
+        }
 
     def _calculate_adaptive_wait_time(self, consecutive_failures: int) -> int:
         """Calculate adaptive wait time based on failure rate."""
@@ -2386,6 +2476,14 @@ class GenericBackupWrapper(threading.Thread):
             device_name = device.get("name", "unknown")
 
             try:
+                previous = self._inflight.get(device_id)
+                if previous is not None and not previous.done():
+                    self._logger.info(
+                        f"Backup of {device_name} (ID: {device_id}) from an earlier "
+                        "cycle is still running; not starting another"
+                    )
+                    continue
+
                 self._logger.info(
                     f"Submitting backup job for device {device_name} (ID: {device_id})"
                 )
@@ -2400,6 +2498,7 @@ class GenericBackupWrapper(threading.Thread):
 
                 # Create fault-isolated backup job wrapper
                 future = executor.submit(self._execute_backup_job_safely, device)
+                self._inflight[device_id] = future
                 futures.append((future, device_id, device_name))
                 successful_submissions += 1
 
@@ -2443,6 +2542,13 @@ class GenericBackupWrapper(threading.Thread):
         device_id = device.get("id", "unknown")
         device_name = device.get("name", "unknown")
 
+        if self._stop_event.is_set():
+            # Reason: a cycle queues every device at once, and the interpreter's exit
+            # waits for the queue to drain. After SIGTERM on 2026-11-13 the unified
+            # service started jobs for 13 more devices until systemd killed it at
+            # 90 s, which left the unit failed and the node with no results backup.
+            return False
+
         try:
             # Use the existing initiate_backup_job method which already has error handling
             return self.initiate_backup_job(device)
@@ -2485,6 +2591,9 @@ class GenericBackupWrapper(threading.Thread):
         timed_out_jobs = 0
 
         for future, device_id, device_name in futures:
+            if self._stop_event.is_set():
+                self._logger.info("Stopping: not waiting for the remaining backups")
+                break
             try:
                 self._logger.info(
                     f"Waiting for backup completion: {device_name} (ID: {device_id})"
@@ -2506,21 +2615,13 @@ class GenericBackupWrapper(threading.Thread):
                     )
 
             except concurrent.futures.TimeoutError:
+                # Reason: a running job cannot be cancelled, and it is not failing; it
+                # carries on, and no new job starts for this device until it ends.
                 timed_out_jobs += 1
-                self._logger.error(
-                    f"⏰ Backup TIMED OUT (600s): {device_name} (ID: {device_id})"
+                self._logger.info(
+                    f"Backup still running after 600 s: {device_name} (ID: {device_id}); "
+                    "leaving it to finish"
                 )
-
-                # Cancel the timed out job to free resources
-                try:
-                    future.cancel()
-                    self._handle_backup_failure(
-                        device_id, "Backup timed out after 600 seconds"
-                    )
-                except Exception as cancel_error:
-                    self._logger.error(
-                        f"Error canceling timed out job for {device_id}: {cancel_error}"
-                    )
 
             except Exception as e:
                 failed_jobs += 1
@@ -2544,7 +2645,7 @@ class GenericBackupWrapper(threading.Thread):
         self._logger.info(f"Total jobs: {total_jobs}")
         self._logger.info(f"Successful: {successful_jobs}")
         self._logger.info(f"Failed: {failed_jobs}")
-        self._logger.info(f"Timed out: {timed_out_jobs}")
+        self._logger.info(f"Still running: {timed_out_jobs}")
         self._logger.info(
             f"Success rate: {(successful_jobs/total_jobs*100):.1f}%"
             if total_jobs > 0
@@ -2608,9 +2709,14 @@ class GenericBackupWrapper(threading.Thread):
             setattr(self.backup_status[device_id], key, value)
 
     def stop(self):
-        """Stop the backup wrapper gracefully."""
+        """
+        Stop the backup wrapper: no job or step starts after this, and the
+        subprocesses of running jobs are ended, so the service exits in seconds.
+        """
         self._logger.info("Stopping backup wrapper...")
         self._stop_event.set()
+        for job in list(self._backup_instances.values()):
+            job.terminate()
 
     def is_running(self) -> bool:
         """Check if the backup wrapper is running."""
@@ -2771,22 +2877,26 @@ def _get_video_cache_path(
 
     cache_dir = os.path.join(video_directory, ".cache")
     os.makedirs(cache_dir, exist_ok=True)
-    return os.path.join(cache_dir, f"video_cache_{device_id}.pkl")
+    # JSON rather than pickle: this file sits in the data directory, which is
+    # writable by the backup user and synced from devices, and unpickling it
+    # executes whatever it contains. Nothing cached here is more than strings,
+    # numbers and booleans, so there was never anything for pickle to buy.
+    return os.path.join(cache_dir, f"video_cache_{device_id}.json")
 
 
 def _load_video_cache(
     device_id: str, video_directory: str = "/ethoscope_data/videos"
 ) -> dict:
     """Load video file cache from disk."""
+    import json
     import logging
     import os
-    import pickle
 
     cache_path = _get_video_cache_path(device_id, video_directory)
     try:
         if os.path.exists(cache_path):
-            with open(cache_path, "rb") as f:
-                cache_data = pickle.load(f)
+            with open(cache_path) as f:
+                cache_data = json.load(f)
                 # Validate cache structure
                 if (
                     isinstance(cache_data, dict)
@@ -2803,15 +2913,15 @@ def _save_video_cache(
     device_id: str, video_files: dict, video_directory: str = "/ethoscope_data/videos"
 ) -> None:
     """Save video file cache to disk."""
+    import json
     import logging
-    import pickle
     import time
 
     cache_path = _get_video_cache_path(device_id, video_directory)
     try:
         cache_data = {"files": video_files, "timestamp": time.time()}
-        with open(cache_path, "wb") as f:
-            pickle.dump(cache_data, f)
+        with open(cache_path, "w") as f:
+            json.dump(cache_data, f)
         logging.info(
             f"Saved video cache for {device_id}: {len(video_files)} files to {cache_path}"
         )
@@ -2840,23 +2950,24 @@ def _get_device_size_cache_path(
 
     cache_dir = os.path.join(base_directory, ".cache")
     os.makedirs(cache_dir, exist_ok=True)
-    return os.path.join(cache_dir, f"device_size_cache_{device_id}.pkl")
+    # JSON rather than pickle - see _get_video_cache_path.
+    return os.path.join(cache_dir, f"device_size_cache_{device_id}.json")
 
 
 def _load_device_size_cache(
     device_id: str, base_directory: str = "/ethoscope_data"
 ) -> dict:
     """Load device size cache from disk."""
+    import json
     import logging
     import os
-    import pickle
     import time
 
     cache_path = _get_device_size_cache_path(device_id, base_directory)
     try:
         if os.path.exists(cache_path):
-            with open(cache_path, "rb") as f:
-                cache_data = pickle.load(f)
+            with open(cache_path) as f:
+                cache_data = json.load(f)
 
                 # Validate cache structure and check TTL
                 if (
@@ -2890,8 +3001,8 @@ def _save_device_size_cache(
     base_directory: str = "/ethoscope_data",
 ) -> None:
     """Save device size cache to disk."""
+    import json
     import logging
-    import pickle
     import time
 
     cache_path = _get_device_size_cache_path(device_id, base_directory)
@@ -2903,8 +3014,8 @@ def _save_device_size_cache(
             "ttl": 3600,  # 1 hour cache TTL
         }
 
-        with open(cache_path, "wb") as f:
-            pickle.dump(cache_data, f)
+        with open(cache_path, "w") as f:
+            json.dump(cache_data, f)
 
         logging.info(
             f"Saved device size cache for {device_id}: videos={_format_bytes_simple(videos_size)}, "
@@ -3039,20 +3150,18 @@ def _enhance_databases_with_rsync_info(
         import json
         import logging
         import os
-        import urllib.error
-        import urllib.request
 
         # Try to get enhanced file info from rsync backup service
         rsync_url = "http://localhost:8093/status"
 
-        with urllib.request.urlopen(rsync_url, timeout=5) as response:
+        with open_http_url(rsync_url, timeout=5) as response:
             rsync_data = json.loads(response.read().decode())
 
         # Extract file details for this device
         device_data = rsync_data.get("devices", {}).get(device_id, {})
 
         if device_data:
-            logging.info(
+            logging.debug(
                 f"[ENHANCE] Found device data for {device_id} in rsync service"
             )
         else:
@@ -3089,13 +3198,13 @@ def _enhance_databases_with_rsync_info(
         video_data = synced_data.get("videos", {})
         transfer_details = device_data.get("transfer_details", {})
 
-        logging.info(f"[ENHANCE] Video data available: {bool(video_data)}")
-        logging.info(
+        logging.debug(f"[ENHANCE] Video data available: {bool(video_data)}")
+        logging.debug(
             f"[ENHANCE] Transfer details available: {bool(transfer_details.get('videos'))}"
         )
 
         if video_data or transfer_details.get("videos"):
-            logging.info("[ENHANCE] Processing video backup data...")
+            logging.debug("[ENHANCE] Processing video backup data...")
             # Add video backup to databases structure
             if "Video" not in databases:
                 databases["Video"] = {}
@@ -3186,7 +3295,7 @@ def _enhance_databases_with_rsync_info(
                         # Save updated cache with all current files
                         _save_video_cache(device_id, video_files, video_directory)
 
-                        logging.info(
+                        logging.debug(
                             f"[ENHANCE] Found {len(video_files)} video files via cache-aware filesystem fallback "
                             f"(cache hits: {cache_hits}, fresh scans: {new_files_found})"
                         )
@@ -3199,7 +3308,7 @@ def _enhance_databases_with_rsync_info(
             # This replaces the problematic disk_usage_bytes which was returning total directory size
             device_sizes = _get_device_backup_sizes_cached(device_id, base_directory)
 
-            logging.info(
+            logging.debug(
                 f"[ENHANCE] Device {device_id} backup sizes: "
                 f"videos={_format_bytes_simple(device_sizes['videos_size'])}, "
                 f"cache_hit={device_sizes['cache_hit']}, "

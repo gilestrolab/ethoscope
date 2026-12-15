@@ -18,7 +18,14 @@ import urllib.request
 # Where the node keeps its SQLite. The updater runs on the same machine as the
 # node when ``is_node`` is true, so a direct write is the simplest way to record
 # a user intervention without coupling the updater package to ethoscope_node.
-NODE_DB_PATH = "/etc/ethoscope/ethoscope-node.db"
+# Resolve the config dir the same way the node does (ETHOSCOPE_CONFIG_DIR ->
+# {ETHOSCOPE_DATA_DIR or /ethoscope_data}/config). The logic is duplicated rather
+# than imported to keep the updater package independent; systemd supplies these
+# vars via the bootstrap env file (/etc/ethoscope/environment).
+_node_config_dir = os.environ.get("ETHOSCOPE_CONFIG_DIR") or os.path.join(
+    os.environ.get("ETHOSCOPE_DATA_DIR", "/ethoscope_data"), "config"
+)
+NODE_DB_PATH = os.path.join(_node_config_dir, "ethoscope-node.db")
 
 
 def record_device_intervention(device_id: str, action: str) -> bool:
@@ -104,7 +111,7 @@ def get_machine_name(path="/etc/machine-name"):
         return "VIRTUASCOPE_" + str(random.randint(100, 999))
 
 
-def scan_one_device(ip, timeout=2, port=8888, page="id"):
+def scan_one_device(ip, timeout=5, port=8888, page="id"):
     """
     :param url: the url to parse
     :param timeout: the timeout of the url request
@@ -147,6 +154,7 @@ def update_dev_map_wrapped(
     port=9000,
     data=None,
     result_main_dir="/ethoscope_data/results",
+    timeout=10,
 ):
     """
     Just a routine to format our GET urls. This improves readability whilst allowing us to change convention (e.g. port) without rewriting everything.
@@ -155,6 +163,7 @@ def update_dev_map_wrapped(
     :param what: e.g. /data, /control
     :param type: the type of request for POST
     :param port:
+    :param timeout: seconds to wait for the device to answer
     :return:
     """
 
@@ -171,7 +180,7 @@ def update_dev_map_wrapped(
     logging.info(f"requesting {request_url}")
 
     try:
-        f = urllib.request.urlopen(req, timeout=10)
+        f = urllib.request.urlopen(req, timeout=timeout)
         message = f.read()
 
         if message:
@@ -210,10 +219,16 @@ def update_dev_map_wrapped(
     return devices_map
 
 
-def receive_device_IPs():
+def receive_known_devices():
     """
-    Interrogates the NODE on its current knowledge of devices, then extracts from the JSON record
-    only the IPs
+    Interrogate the NODE on its current knowledge of devices.
+
+    The node's scanner already knows every device's id and name, so we carry those
+    through rather than just the IP. That way a device whose update server fails to
+    answer can still be listed as unreachable instead of vanishing from the table.
+
+    Returns:
+        list: (id, name, url) tuples for every device the node does not call offline.
     """
     devices = []
     try:
@@ -221,10 +236,11 @@ def receive_device_IPs():
         req = urllib.request.Request(url, headers={"Content-Type": "application/json"})
         f = urllib.request.urlopen(req, timeout=10)
         js = json.load(f)
-        for key in js:
-            if js[key]["status"] != "offline" and "ip" in js[key]:
-                devices.append("http://{}".format(js[key]["ip"]))
-        # devices = [ "http://" + js[key]['ip'] for key in js.keys() if js[key]['status'] != "offline" ]
+        for key, info in js.items():
+            if info.get("status") != "offline" and info.get("ip"):
+                devices.append(
+                    (key, info.get("name") or key, "http://{}".format(info["ip"]))
+                )
     except Exception:
         logging.error(
             "The node ethoscope server is not running or cannot be reached. A list of available ethoscopes could not be found."
@@ -234,34 +250,166 @@ def receive_device_IPs():
     return devices
 
 
+# Seconds to wait before re-probing devices that missed the first round. Long enough
+# for a service restart to finish binding its port, short enough not to drag out a scan
+# in which everything is healthy (the retry only runs when something did not answer).
+PROBE_RETRY_DELAY = 4
+
+
+def _probe_devices(known):
+    """
+    Ask each device's update server who it is, in parallel.
+
+    :param known: (id, name, url) tuples as returned by receive_known_devices().
+
+    Returns:
+        tuple: ({device_reported_id: (url, name)}, [(id, name, url) that did not answer])
+    """
+    answered = {}
+    silent = []
+
+    with futures.ThreadPoolExecutor(max_workers=128) as executor:
+        fs = {
+            executor.submit(scan_one_device, url): (node_id, name, url)
+            for node_id, name, url in known
+        }
+        for f in concurrent.futures.as_completed(fs):
+            node_id, name, url = fs[f]
+            try:
+                id, ip = f.result()
+            except Exception:
+                logging.error(f"Error whilst pinging {url}")
+                logging.error(traceback.format_exc())
+                silent.append((node_id, name, url))
+                continue
+
+            if id is None:
+                silent.append((node_id, name, url))
+            else:
+                answered[id] = (ip, name)
+
+    return answered, silent
+
+
+def _enrich_device_map(
+    devices_map, ids, what="data", port=9000, timeout=10, mark_broken_on_error=False
+):
+    """
+    Query one endpoint on every given device in parallel and merge the replies.
+
+    :param devices_map: the map to update in place.
+    :param ids: the device ids to query.
+    :param what: endpoint path, e.g. "data" or "device/check_update".
+    :param port: port to query.
+    :param timeout: seconds to wait for each device.
+    :param mark_broken_on_error: whether a non-network error marks the device as
+        "Software broken" -- only meaningful for the first round, which is what
+        establishes that a device is running at all.
+    """
+    if not ids:
+        return
+
+    with futures.ThreadPoolExecutor(max_workers=128) as executor:
+        fs = {
+            executor.submit(
+                update_dev_map_wrapped,
+                devices_map,
+                id,
+                what=what,
+                port=port,
+                timeout=timeout,
+            ): id
+            for id in ids
+        }
+
+        for f in concurrent.futures.as_completed(fs):
+            id = fs[f]
+            try:
+                devices_map[id].update(f.result())
+            except Exception as e:
+                if isinstance(e.__cause__, (TimeoutError, urllib.error.URLError)):
+                    devices_map[id]["status"] = "Unreachable"
+                    logging.warning(
+                        f"Device {id} is unreachable (timeout/network error) "
+                        f"whilst requesting {what}"
+                    )
+                else:
+                    if mark_broken_on_error:
+                        devices_map[id]["status"] = "Software broken"
+                    logging.error(f"Could not get {what} from device {id}:")
+                    logging.error(traceback.format_exc())
+
+
 def generate_new_device_map():
     """
     Generate the device map as JSON dictionary
     Interrogates only IPs passed on by the NODE, thus piggybacking on the node's knowledge of the subnet
     """
     devices_map = {}
-    urls = receive_device_IPs()
+    known = receive_known_devices()
 
-    # We can use a with statement to ensure threads are cleaned up promptly
-    with futures.ThreadPoolExecutor(max_workers=128) as executor:
-        # Start the load operations and mark each future with its URL
+    answered, silent = _probe_devices(known)
 
-        fs = [executor.submit(scan_one_device, url) for url in urls]
-        for f in concurrent.futures.as_completed(fs):
+    # Reason: restarting a device's services is exactly what an update does, and a
+    # device mid-restart cannot answer. One retry after a pause clears most of the
+    # spurious "Unreachable" rows without slowing a healthy scan down at all.
+    if silent:
+        logging.info(
+            f"{len(silent)} device(s) did not answer the first probe; retrying once "
+            f"in {PROBE_RETRY_DELAY}s"
+        )
+        time.sleep(PROBE_RETRY_DELAY)
+        retried, silent = _probe_devices(silent)
+        answered.update(retried)
 
-            try:
-                id, ip = f.result()
-                if id is None:
-                    continue
-                devices_map[id] = {"ip": ip, "status": "Software broken", "id": id}
+    for id, (ip, name) in answered.items():
+        devices_map[id] = {
+            "ip": ip,
+            "status": "Software broken",
+            "id": id,
+            "name": name,
+        }
 
-            except Exception:
-                logging.error("Error whilst pinging url")
-                logging.error(traceback.format_exc())
+    for node_id, name, url in silent:
+        # Listing the device as unreachable keeps it visible and selectable; dropping
+        # it silently removed the very devices most likely to need attention.
+        logging.warning(
+            f"Device {name} ({url}) did not answer its update server; "
+            "listing it as unreachable."
+        )
+        devices_map[node_id] = {
+            "ip": url,
+            "status": "Unreachable",
+            "id": node_id,
+            "name": name,
+        }
 
     if len(devices_map) < 1:
         logging.warning("No device detected")
         return devices_map
+
+    logging.info(f"Detected {len(devices_map)} devices:\n{list(devices_map.keys())}")
+
+    # Devices that never answered the probe cannot answer these either; querying them
+    # would only add the full timeout of each round to the scan.
+    reachable = [
+        id for id, dev in devices_map.items() if dev["status"] != "Unreachable"
+    ]
+
+    _enrich_device_map(devices_map, reachable, mark_broken_on_error=True)
+    _enrich_device_map(devices_map, reachable, what="device/active_branch", port="8888")
+    _enrich_device_map(
+        devices_map,
+        reachable,
+        what="device/check_update",
+        port="8888",
+        # Reason: the device runs a live `git fetch` to answer this, which regularly
+        # takes longer than the default 10s on a Pi. Kept well under the front proxy's
+        # timeout, since the three rounds are sequential.
+        timeout=30,
+    )
+
+    return devices_map
 
     logging.info(f"Detected {len(devices_map)} devices:\n{list(devices_map.keys())}")
 
@@ -329,6 +477,9 @@ def generate_new_device_map():
                     id,
                     what="device/check_update",
                     port="8888",
+                    # Reason: the device runs a live `git fetch` to answer this,
+                    # which regularly takes longer than the default 10s on a Pi.
+                    timeout=45,
                 )
             ] = id
         for f in concurrent.futures.as_completed(fs):
@@ -349,12 +500,44 @@ def generate_new_device_map():
     return devices_map
 
 
+def hostname_of(address):
+    """
+    The host part of ``address``, however it happens to be written.
+
+    Args:
+        address (str): A bare address or hostname ("192.168.1.22", "node"), or a
+            URL carrying either ("http://192.168.1.22:9000").
+
+    Returns:
+        str: The host on its own, with any scheme, port and path removed.
+
+    Raises:
+        ValueError: If no host can be read out of ``address``.
+
+    ``urlparse`` only fills in ``hostname`` when the string has a scheme or
+    starts with "//", so a bare address used to come back as ``None`` and the
+    caller went on to request ``http://None:8888/...``. That surfaced as
+    "Name or service not known", which points at the network rather than at the
+    address the caller passed - so prepend the "//" that makes urlparse read a
+    bare address as a host, and say so plainly when there is nothing to read.
+    """
+    address = (address or "").strip()
+    if "//" not in address:
+        address = f"//{address}"
+
+    hostname = urllib.parse.urlparse(address).hostname
+    if not hostname:
+        raise ValueError(f"No host in address {address!r}")
+
+    return hostname
+
+
 def updates_api_wrapper(
     ip, id, what="check_update", type=None, port=8888, data=None, timeout=10
 ):
     response = ""
 
-    hn = urllib.parse.urlparse(ip).hostname
+    hn = hostname_of(ip)
 
     request_url = f"http://{hn}:{port}/{what}/{id}"
 
@@ -452,17 +635,18 @@ def reload_node_daemon():
     logging.info("Restarting ethoscope_node service")
     _reload_daemon("ethoscope_node")
 
-    # Restart update service
-    logging.info("Restarting ethoscope_update_node service")
-    _reload_daemon("ethoscope_update_node")
-
     # Restart any active backup services
     active_backup_services = _get_active_backup_services()
     for service in active_backup_services:
         logging.info(f"Restarting active backup service: {service}")
         _reload_daemon(service)
 
-    logging.info("Node service reload complete")
+    # Reason: this runs inside ethoscope_update_node, so restarting it ends this
+    # process. It has to come last: when it came before the backup services,
+    # they were never restarted, and the node's backup ran the old code after
+    # every update (2026-10-03: a fix to the backup stayed inactive).
+    logging.info("Restarting ethoscope_update_node service (last: it is this process)")
+    _reload_daemon("ethoscope_update_node")
 
 
 def reload_device_daemon():

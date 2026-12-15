@@ -19,8 +19,13 @@ from ethoscope_node.scanner.base_scanner import (
     ScanException,
 )
 from ethoscope_node.scanner.ethoscope_streaming import EthoscopeStreamManager
-from ethoscope_node.utils.configuration import EthoscopeConfiguration, ensure_ssh_keys
+from ethoscope_node.utils.configuration import (
+    EthoscopeConfiguration,
+    get_ssh_key_paths,
+)
 from ethoscope_node.utils.etho_db import ExperimentalDB
+from ethoscope_node.utils.network import open_http_url
+from ethoscope_node.utils.paths import resolve_config_dir
 
 # Constants
 STREAMING_PORT = 8887
@@ -40,12 +45,12 @@ class Ethoscope(BaseDevice):
         "stream": "stream.mjpg",
         "user_options": "user_options",
         "log": "data/log",
+        "runs": "data/runs",
         "static": "static",
         "controls": "controls",
         "machine_info": "machine",
         "connected_module": "module",
         "update": "update",
-        "dumpdb": "dumpSQLdb",
     }
 
     ALLOWED_INSTRUCTIONS = {
@@ -53,12 +58,13 @@ class Ethoscope(BaseDevice):
         "start": ["stopped"],
         "start_record": ["stopped"],
         "stop": ["streaming", "running", "recording"],
+        # Reschedules or cancels the automatic stop of a run already under way, so it
+        # is only meaningful while one is.
+        "set_autostop": ["streaming", "running", "recording"],
         "poweroff": ["stopped"],
         "reboot": ["stopped"],
         "restart": ["stopped"],
-        "dumpdb": ["stopped"],
         "offline": [],
-        "convertvideos": ["stopped"],
         "test_module": ["stopped"],
     }
 
@@ -71,6 +77,14 @@ class Ethoscope(BaseDevice):
         "reboot",
         "restart",
     }
+    # Instructions after which the device is expected to disappear.
+    _DEPARTURE_INSTRUCTIONS = {"poweroff", "reboot", "restart"}
+    # A departure the device never acted on is dropped after this long.
+    _DEPARTURE_NOT_TAKEN_S = 120
+    # A device updating its software before it reboots keeps answering for
+    # minutes and takes longer to come back.
+    _SELF_REBOOT_WINDOW_S = 15 * 60
+    FRESH_CARD_NAME = "ETHOSCOPE_000"
 
     def __init__(
         self,
@@ -78,13 +92,13 @@ class Ethoscope(BaseDevice):
         port: int = ETHOSCOPE_PORT,
         refresh_period: float = 5,
         results_dir: str = "/ethoscope_data/results",
-        config_dir: str = "/etc/ethoscope",
+        config_dir: str | None = None,
         config: EthoscopeConfiguration | None = None,
     ):
         # Initialize ethoscope-specific attributes BEFORE calling parent
         self._results_dir = results_dir
-        self._config_dir = config_dir
-        self._edb = ExperimentalDB(config_dir)
+        self._config_dir = config_dir or resolve_config_dir()
+        self._edb = ExperimentalDB(self._config_dir)
         self._last_db_info = 0
         self._device_controller_created = time.time()
         self._ping_count = 0  # Initialize ping counter
@@ -98,6 +112,15 @@ class Ethoscope(BaseDevice):
         # run finalisation. See ``_reconcile_run_state``.
         self._active_run_id: str | None = None
         self._unreached_since: float | None = None
+
+        # A reboot, restart or shutdown the node asked for (see _handle_departure),
+        # so the device's disappearance is expected, not an accident.
+        self._departure: dict | None = None
+        # The device accepted a rename: it mints a new machine id at its next
+        # boot and returns as a new entry, so this one will not come back.
+        self._identity_changes = False
+        # The EthoscopeScanner holding this entry (set by EthoscopeScanner.add).
+        self._registry = None
 
         # Use provided configuration or create new one
         self._config = config or EthoscopeConfiguration()
@@ -153,6 +176,8 @@ class Ethoscope(BaseDevice):
             self._edb.recordIntervention(self._id, instruction)
 
         self._check_instruction_status(instruction)
+        if instruction in self._DEPARTURE_INSTRUCTIONS:
+            self._expect_departure(instruction)
 
         # Handle post_data properly - it might already be bytes or need conversion
         json_data = None
@@ -171,14 +196,20 @@ class Ethoscope(BaseDevice):
         try:
             self._get_json(post_url, timeout=3, post_data=json_data)
         except ScanException as e:
-            if instruction in ["poweroff", "reboot", "restart"]:
+            if instruction in self._DEPARTURE_INSTRUCTIONS:
                 pass  # Expected for power operations
             else:
                 raise DeviceError(
                     "Cannot send '{instruction}' to device in status '{current_status}'"
                 ) from e
 
-        self._update_info()
+        try:
+            self._update_info()
+        except ScanException:
+            # Reason: a device going down cannot answer; that is the request
+            # working, not failing.
+            if instruction not in self._DEPARTURE_INSTRUCTIONS:
+                raise
 
     def send_settings(self, post_data: dict | bytes) -> Any:
         """Send settings update to ethoscope."""
@@ -192,9 +223,46 @@ class Ethoscope(BaseDevice):
         update_url = (
             f"http://{self._ip}:{self._port}/{self.REMOTE_PAGES['update']}/{self._id}"
         )
-        result = self._get_json(update_url, timeout=3, post_data=json_data)
+        # Reason: sent once, with time to answer. A rename runs raspi-config on the
+        # device (well over 3 s on a Pi 3), and every resend minted another id.
+        result = self._get_json_once(update_url, timeout=30, post_data=json_data)
+        if isinstance(result, dict) and result.get("haschanged"):
+            if self._renames(json_data):
+                self._identity_changes = True
+                self._logger.info(
+                    f"Device {self._id} accepted a rename; it returns under a new id"
+                )
+        if isinstance(result, dict) and result.get("self_reboot"):
+            # The device updates its software, then reboots by itself: the node
+            # sends no reboot, so it records the departure here.
+            self._expect_departure("reboot", window_s=self._SELF_REBOOT_WINDOW_S)
         self._update_info()
         return result
+
+    def _renames(self, json_data: bytes) -> bool:
+        """
+        Tell whether a settings request changes the device's number (and so its id).
+
+        Args:
+            json_data (bytes): The JSON body sent to the device.
+
+        Returns:
+            bool: True if it sets an ``etho_number`` other than the current one.
+        """
+        try:
+            body = json.loads(json_data)
+            # Reason: the settings dialog nests its fields as
+            # {"machine_options": {"arguments": {...}}}, which is also what the
+            # device reads; the flat form is accepted for direct API callers.
+            arguments = (body.get("machine_options") or {}).get("arguments") or body
+            wanted = int(arguments.get("etho_number"))
+        except (TypeError, ValueError, AttributeError):
+            return False
+        try:
+            current = int(str(self._info.get("name", "")).rsplit("_", 1)[-1])
+        except ValueError:
+            return True  # unknown number: assume it changes
+        return wanted != current
 
     def _check_instruction_status(self, instruction: str):
         """Validate that instruction is allowed for current status."""
@@ -299,17 +367,45 @@ class Ethoscope(BaseDevice):
         except ScanException:
             return None
 
-    def dump_sql_db(self) -> dict[str, Any] | None:
-        """Trigger SQL database dump on ethoscope."""
+    def list_runs(self) -> dict[str, Any] | None:
+        """
+        List the device's run directories with per-file size and mtime.
+
+        Returns:
+            dict | None: The device's listing (``runs``, ``other``, ``disk``), or
+            None when the device cannot be reached or is too old to serve the route.
+        """
         try:
-            url = f"http://{self._ip}:{self._port}/{self.REMOTE_PAGES['dumpdb']}/{self._id}"
-            return self._get_json(url, timeout=3)
+            url = (
+                f"http://{self._ip}:{self._port}/{self.REMOTE_PAGES['runs']}/{self._id}"
+            )
+            return self._get_json(url, timeout=30)
         except ScanException:
             return None
 
-    def dumpSQLdb(self):
-        """Legacy method name for compatibility."""
-        return self.dump_sql_db()
+    def remove_runs(self, paths: list[str]) -> dict[str, Any] | None:
+        """
+        Ask the device to delete the given run directories.
+
+        The node sends only runs it has verified against its own backup copies; the
+        device validates them again and refuses unless it is stopped.
+
+        Args:
+            paths (list[str]): Absolute run directories on the device.
+
+        Returns:
+            dict | None: The device's result (``removed``, ``failed``,
+            ``freed_bytes``, ``disk``), or None when it cannot be reached.
+        """
+        try:
+            url = (
+                f"http://{self._ip}:{self._port}/{self.REMOTE_PAGES['runs']}"
+                f"/{self._id}/remove"
+            )
+            post_data = json.dumps({"runs": list(paths)}).encode("utf-8")
+            return self._get_json(url, timeout=120, post_data=post_data)
+        except ScanException:
+            return None
 
     def last_image(self):
         """Get the last drawn image from ethoscope."""
@@ -319,7 +415,7 @@ class Ethoscope(BaseDevice):
         try:
             img_path = self._info["last_drawn_img"]
             img_url = f"http://{self._ip}:{self._port}/{self.REMOTE_PAGES['static']}/{img_path}"
-            return urllib.request.urlopen(img_url, timeout=3)
+            return open_http_url(img_url, timeout=3)
         except (KeyError, urllib.error.HTTPError) as e:
             self._logger.error(f"Could not get image for {self._id}: {e}")
             raise
@@ -329,7 +425,7 @@ class Ethoscope(BaseDevice):
         try:
             img_path = self._info["dbg_img"]
             img_url = f"http://{self._ip}:{self._port}/{self.REMOTE_PAGES['static']}/{img_path}"
-            return urllib.request.urlopen(img_url, timeout=3)
+            return open_http_url(img_url, timeout=3)
         except Exception as e:
             self._logger.warning(f"Could not get debug image: {e}")
             return None
@@ -376,8 +472,25 @@ class Ethoscope(BaseDevice):
 
         # Fetch device info
         if not self._fetch_device_info():
-            self._handle_unreachable_state(previous_status)
+            if self._departure is not None:
+                self._handle_departure()
+            elif self._registry is not None and self._registry.has_live_twin(self):
+                # Reason: another entry answers for this id (a fresh card came
+                # up at a new IP); this one is the stale copy at the old IP.
+                self._forget("another entry answers for this id")
+            else:
+                self._handle_unreachable_state(previous_status)
+                if (
+                    self.get_device_status().status_name == "offline"
+                    and self._info.get("name") == self.FRESH_CARD_NAME
+                ):
+                    # Reason: ETHOSCOPE_000 is the shared identity of fresh cards,
+                    # not a machine; keeping it would capture the next card.
+                    self._forget("a fresh card that went away")
             raise ScanException(f"Failed to fetch device info from {self._ip}")
+
+        if self._departure is not None:
+            self._departure_answered()
 
         new_status = self._info.get("status", "offline")
 
@@ -405,7 +518,9 @@ class Ethoscope(BaseDevice):
                     )
 
         # Handle device states
-        if previous_status == "offline" and new_status != "offline":
+        if previous_status in ("offline", "rebooting", "shutdown") and (
+            new_status != "offline"
+        ):
             self._handle_device_coming_online()
 
         # Check if backup_filename from API response has changed
@@ -483,6 +598,30 @@ class Ethoscope(BaseDevice):
 
         # update comprehensive list of databases - this should not be served here
         self._info.update({"databases": self.databases_info()})
+
+    @staticmethod
+    def _names_an_experiment(experimental_info) -> bool:
+        """
+        Whether an experimental_info block describes a run worth remembering.
+
+        Args:
+            experimental_info: The flat "current" block as a device reports it.
+
+        Returns:
+            bool: True if it names a user or a place.
+
+        Truthiness will not answer this. Streaming is started with a fully
+        defaulted ExperimentalInformation - no user, no location, but
+        light-schedule defaults (period 1440, max_light 100) that leave the dict
+        itself non-empty. Promoting that when the stream stopped overwrote the
+        last real run's user and incubator with blanks on the home page, which
+        is a lot to pay for a minute of looking through the camera. Tracking and
+        recording both demand a user and a location before the interface will
+        start them, so either being present is what separates a run from a look.
+        """
+        if not isinstance(experimental_info, dict):
+            return False
+        return bool(experimental_info.get("name") or experimental_info.get("location"))
 
     def _reorganize_experimental_info(self, new_info: dict):
         """
@@ -606,7 +745,7 @@ class Ethoscope(BaseDevice):
                 "streaming",
             ]:
                 # Device just stopped - move current to previous, clear current
-                if nested_experimental_info["current"]:
+                if self._names_an_experiment(nested_experimental_info["current"]):
                     nested_experimental_info["previous"] = nested_experimental_info[
                         "current"
                     ].copy()
@@ -630,7 +769,7 @@ class Ethoscope(BaseDevice):
                 "streaming",
             ]:
                 # Device stopped and lost experimental_info - move current to previous
-                if nested_experimental_info["current"]:
+                if self._names_an_experiment(nested_experimental_info["current"]):
                     nested_experimental_info["previous"] = nested_experimental_info[
                         "current"
                     ].copy()
@@ -736,6 +875,120 @@ class Ethoscope(BaseDevice):
                     f"Updated logger name from {current_logger_name} to {new_logger_name}"
                 )
 
+    def _expect_departure(self, instruction: str, window_s: float | None = None):
+        """
+        Note that the node asked the device to go away (reboot, restart, poweroff).
+
+        Args:
+            instruction (str): The power instruction about to be sent.
+            window_s (float | None): How long it may keep answering, and then stay
+                away, before that is no longer expected; None for the defaults
+                (_DEPARTURE_NOT_TAKEN_S, and the configured reboot grace).
+        """
+        forget = self._identity_changes or (
+            self._info.get("name") == self.FRESH_CARD_NAME
+        )
+        self._departure = {
+            "action": instruction,
+            "since": time.time(),
+            "away": False,
+            "forget": forget,
+            "window_s": window_s,
+        }
+        self._logger.info(
+            f"Device {self._id}: {instruction} requested from the node"
+            + ("; this entry will be forgotten when it goes" if forget else "")
+        )
+
+    def _handle_departure(self):
+        """
+        A poll failed after the node asked the device to go away: expected.
+
+        * an entry that will not return (renamed, or a fresh ETHOSCOPE_000 card)
+          is forgotten; the device comes back as a new entry through discovery;
+        * a shut-down device is shown as such and no longer contacted, until it
+          announces itself again (on_announced);
+        * a rebooting device is shown as rebooting; if it is not back within
+          ``alerts.graceful_shutdown_grace_minutes``, normal unreachable
+          handling takes over, since a reboot that never ends is a real fault.
+        """
+        departure = self._departure
+        departure["away"] = True
+        if departure["forget"]:
+            self._forget(f"{departure['action']} of an entry that will not return")
+            return
+
+        if departure["action"] == "poweroff":
+            if self.get_device_status().status_name != "shutdown":
+                self._logger.info(f"Device {self._id} shut down from the node")
+                self._update_device_status("shutdown")
+                self._edb.updateEthoscopes(ethoscope_id=self._id, status="offline")
+            self.suspend_polling()
+            return
+
+        alerts = self._config.get_custom("alerts") or {}
+        grace_s = departure.get("window_s") or 60 * alerts.get(
+            "graceful_shutdown_grace_minutes", 5
+        )
+        if time.time() - departure["since"] > grace_s:
+            self._logger.warning(
+                f"Device {self._id} not back {grace_s / 60:.0f} min after a "
+                f"{departure['action']} from the node"
+            )
+            self._departure = None
+            self._handle_unreachable_state(self.get_device_status().status_name)
+            return
+
+        if self.get_device_status().status_name != "rebooting":
+            self._logger.info(f"Device {self._id} rebooting at the node's request")
+            self._update_device_status("rebooting")
+            self._edb.updateEthoscopes(ethoscope_id=self._id, status="offline")
+
+    def _departure_answered(self):
+        """A poll succeeded while a departure was pending: drop it once settled."""
+        departure = self._departure
+        if departure["away"]:
+            self._logger.info(f"Device {self._id} back after {departure['action']}")
+            self._departure = None
+        elif time.time() - departure["since"] > (
+            departure.get("window_s") or self._DEPARTURE_NOT_TAKEN_S
+        ):
+            self._logger.warning(
+                f"Device {self._id} still answering "
+                f"{time.time() - departure['since']:.0f} s after {departure['action']}"
+            )
+            self._departure = None
+
+    def _forget(self, reason: str):
+        """
+        Remove this entry from the scanner and stop polling it.
+
+        A renamed device's database row is retired: its old id will not return.
+        ETHOSCOPE_000 has no row (the database refuses that name).
+
+        Args:
+            reason (str): Logged.
+        """
+        name = self._info.get("name", "")
+        if self._identity_changes and name and name != self.FRESH_CARD_NAME:
+            try:
+                self._edb.updateEthoscopes(
+                    ethoscope_id=self._id, active=0, status="offline"
+                )
+            except Exception as e:
+                self._logger.warning(f"Could not retire {self._id}: {e}")
+        self._logger.info(f"Forgetting {name or self._id} at {self._ip}: {reason}")
+        if self._registry is not None:
+            self._registry.forget(self)
+        else:
+            self.stop()
+
+    def on_announced(self):
+        """The device announced itself again: a shut-down device is back."""
+        if self._departure is not None and self._departure["action"] == "poweroff":
+            self._departure = None
+        super().on_announced()
+
     def _handle_unreachable_state(self, previous_status: str):
         """Promote / demote the device status when polling fails.
 
@@ -803,7 +1056,7 @@ class Ethoscope(BaseDevice):
     def _handle_device_coming_online(self):
         """Handle device coming online with SSH key setup."""
         device_name = self._info.get("name", "")
-        if "ETHOSCOPE_OOO" in device_name.upper():
+        if self.FRESH_CARD_NAME in device_name.upper():
             return
 
         # Wait 10 seconds for device to stabilize before attempting SSH operations
@@ -1318,7 +1571,10 @@ class Ethoscope(BaseDevice):
                 )
                 return self._info["previous_backup_filename"]
 
-            self._logger.warning(
+            # Reason: debug, not warning. A stopped device with no database is an
+            # ordinary state, and this runs on every poll: one such device wrote
+            # a warning every 5 s and crowded everything else out of the journal.
+            self._logger.debug(
                 f"Device {self._ip}: No backup filename could be determined"
             )
             return None
@@ -1339,7 +1595,7 @@ class Ethoscope(BaseDevice):
         try:
             # Get SSH key paths
             keys_dir = os.path.join(self._config_dir, "keys")
-            private_key_path, public_key_path = ensure_ssh_keys(keys_dir)
+            private_key_path, public_key_path = get_ssh_key_paths(keys_dir)
 
             # Use sshpass with ssh-copy-id to setup passwordless authentication
             cmd = [
@@ -1453,14 +1709,14 @@ class EthoscopeScanner(DeviceScanner):
         device_refresh_period: float = 5,
         results_dir: str = "/ethoscope_data/results",
         device_class=Ethoscope,
-        config_dir: str = "/etc/ethoscope",
+        config_dir: str | None = None,
         config: EthoscopeConfiguration | None = None,
     ):
         super().__init__(device_refresh_period, device_class)
         self.results_dir = results_dir
-        self.config_dir = config_dir
+        self.config_dir = config_dir or resolve_config_dir()
         self.config = config  # Store config to pass to devices
-        self._edb = ExperimentalDB(config_dir)
+        self._edb = ExperimentalDB(self.config_dir)
         self.timestarted = (
             datetime.datetime.now()
         )  # Keep original name for compatibility
@@ -1603,10 +1859,14 @@ class EthoscopeScanner(DeviceScanner):
                         f"{ip}:{port} (was {existing_device.ip()}:{existing_device._port})"
                     )
                     existing_device._update_address(ip, port)
+                    existing_device.on_announced()
                     with existing_device._lock:
                         existing_device._update_device_status("offline")
                         existing_device._info.update({"last_seen": time.time()})
                     return
+                if existing_device is not None:
+                    # Same address: a shut-down device that booted again.
+                    existing_device.on_announced()
 
             # Check if device already exists by IP (more immediate than waiting for ID)
             with self._lock:
@@ -1626,6 +1886,8 @@ class EthoscopeScanner(DeviceScanner):
 
                         # Reset error state so the next poll fires immediately
                         existing_device.reset_error_state()
+                        # and resume polling a device that had been shut down
+                        existing_device.on_announced()
 
                         # Force ID update to handle device renaming (ETHOSCOPE_000 -> new name)
                         # This is critical when devices are renamed via webUI
@@ -1689,6 +1951,7 @@ class EthoscopeScanner(DeviceScanner):
 
                     if hasattr(device, "zeroconf_name"):
                         device.zeroconf_name = name
+                    device._registry = self
 
                     # Start the device thread immediately (don't wait for ID)
                     device.start()
@@ -1780,6 +2043,45 @@ class EthoscopeScanner(DeviceScanner):
             self._logger.error(
                 f"Error handling device ID change from {old_id} to {new_id}: {e}"
             )
+
+    def forget(self, device) -> None:
+        """
+        Drop an entry from the registry and stop its polling thread.
+
+        Called by the entry itself (Ethoscope._forget) when it knows it will not
+        return: renamed, a fresh card gone away, or a stale copy of a live entry.
+
+        Args:
+            device: The Ethoscope entry.
+        """
+        with self._lock:
+            if device in self.devices:
+                self.devices.remove(device)
+        device.stop()
+
+    def has_live_twin(self, device, within_s: float = 60.0) -> bool:
+        """
+        Tell whether another entry with the same id was reached recently.
+
+        Args:
+            device: The entry asking.
+            within_s (float): How recent the other entry's last contact must be.
+
+        Returns:
+            bool: True if another entry answers for this id.
+        """
+        device_id = device.id()
+        if not device_id:
+            return False
+        now = time.time()
+        with self._lock:
+            others = [d for d in self.devices if d is not device]
+        return any(
+            d.id() == device_id
+            and d._consecutive_errors == 0
+            and now - d._last_successful_contact < within_s
+            for d in others
+        )
 
     def retire_device(self, device_id: str, active: int = 0) -> dict[str, Any]:
         """Retire device by updating database status."""

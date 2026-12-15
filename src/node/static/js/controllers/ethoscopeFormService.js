@@ -7,6 +7,148 @@
         return {
 
             /**
+             * Seed a datetime argument for the single date picker.
+             *
+             * The picker's $parsers writes a moment into the model and its $formatters
+             * reads one back, so anything else in there is unreadable. Datetime
+             * defaults used to be seeded as a [label, value] array, which the
+             * formatter then handed to moment() as if it were a list of date parts -
+             * which is why no backend argument had ever been able to use this type.
+             *
+             * @param {*} value - The argument's declared default
+             * @returns {Object|null} A moment, or null for "nothing set"
+             */
+            momentOrNull: function(value) {
+                if (value === null || value === undefined || value === '') return null;
+                if (typeof moment === 'undefined') return null;
+
+                var m = moment.isMoment(value) ? value : moment(value);
+                return m.isValid() ? m : null;
+            },
+
+            /**
+             * Convert widget values into what the device expects on the wire.
+             *
+             * The form widgets each hand back their own shape: the date range picker
+             * writes an object carrying a `formatted` string, the single date picker
+             * writes a moment, and datetime defaults are seeded as a
+             * [label, value] pair. The device wants a string or a unix timestamp.
+             *
+             * This used to be done twice, differently: start_tracking unwrapped only
+             * `formatted` objects and start_recording unwrapped only [Date, value]
+             * arrays, so the same argument reached the device in a different shape
+             * depending on which form it was submitted from.
+             *
+             * Mutates in place and also returns. Accepts either the selected options
+             * keyed by option group, or the stimulator sequence array - both are a
+             * collection of objects carrying an `arguments` map.
+             *
+             * @param {Object|Array} option - Option groups, or the stimulator sequence
+             * @returns {Object|Array} The same collection, with values normalised
+             */
+            normaliseArguments: function(option) {
+                var self = this;
+                if (!option) return option;
+
+                Object.keys(option).forEach(function(group) {
+                    var args = option[group] && option[group].arguments;
+                    if (!args) return;
+
+                    Object.keys(args).forEach(function(name) {
+                        args[name] = self.normaliseArgumentValue(args[name]);
+                    });
+                });
+
+                return option;
+            },
+
+            /**
+             * Normalise one widget value. See normaliseArguments.
+             *
+             * @param {*} value - Whatever the widget bound to the argument
+             * @returns {*} A string, a unix timestamp, or the value unchanged
+             */
+            normaliseArgumentValue: function(value) {
+                if (!value || typeof value !== 'object') return value;
+
+                // Date range picker: an object carrying its own formatted string.
+                if (value.hasOwnProperty('formatted')) return value.formatted;
+
+                // A single date picker the user cleared. Its parser writes this shape
+                // rather than null, and the device would read the object as a date.
+                if (value.hasOwnProperty('startDate') && value.startDate === null &&
+                    value.endDate === null) {
+                    return '';
+                }
+
+                // A duration: one value with named parts, passed through as it stands.
+                if (value.hasOwnProperty('days') || value.hasOwnProperty('hours') ||
+                    value.hasOwnProperty('minutes')) {
+                    return value;
+                }
+
+                // Single date picker: the directive's parser writes a moment.
+                if (typeof moment !== 'undefined' && moment.isMoment(value)) {
+                    return value.isValid() ? value.unix() : '';
+                }
+
+                if (value instanceof Date) return Math.floor(value.getTime() / 1000);
+
+                // A [label, value] pair, as datetime defaults are seeded.
+                if (Array.isArray(value) && value.length === 2) return value[1];
+
+                return value;
+            },
+
+            /**
+             * Would submitting this form need the device rebooted to take effect?
+             *
+             * Reads the pending values against the descriptors the device served,
+             * so the answer is the same whether it is asked to label the submit
+             * button or to decide what to do once the POST comes back.
+             *
+             * @param {Object} options - Raw options data from the device, as
+             *   $scope.user_options[optionType].
+             * @param {Object} selected - The payload about to be submitted, as
+             *   $scope.selected_options[optionType].
+             * @returns {boolean} True if any argument marked requires_reboot is
+             *   actually pending.
+             */
+            requiresReboot: function(options, selected) {
+                if (!options || !selected) return false;
+
+                return Object.keys(options).some(function(group) {
+                    var chosen = selected[group];
+                    if (!chosen) return false;
+
+                    var candidates = options[group] || [];
+                    var opt = null;
+                    for (var i = 0; i < candidates.length; i++) {
+                        if (candidates[i].name === chosen.name) {
+                            opt = candidates[i];
+                            break;
+                        }
+                    }
+                    if (!opt) return false;
+
+                    return (opt.arguments || []).some(function(arg) {
+                        if (!arg.requires_reboot) return false;
+                        var value = (chosen.arguments || {})[arg.name];
+
+                        // An argument flagged is_action asks the device to DO
+                        // something, so its default is a recommendation and not the
+                        // state the device holds: it is pending whenever it is on.
+                        // Every other argument describes a state, and is pending
+                        // only once the user has actually moved it - otherwise a
+                        // device that merely has remote logging enabled would offer
+                        // to reboot on every visit to the settings dialog.
+                        if (arg.is_action) return !!value;
+                        return String(value) !== String(arg.default);
+                    });
+                });
+            },
+
+            /**
              * Initialize form options with default values
              * @param {string} optionType - Type of options (tracking, recording, update_machine)
              * @param {Object} data - Raw options data from server
@@ -21,6 +163,15 @@
                 for (var i = 0; i < keys.length; i++) {
                     var key = keys[i];
                     if (!data[key] || !data[key][0]) continue;
+
+                    // Reason: the interactor is chosen only through the stimulator
+                    // sequence ("Add Stimulator"); no widget shows a seeded class.
+                    // Seeding the first listed class here meant that, once
+                    // DefaultStimulator was hidden from the list (41c1975a), every
+                    // run started without a stimulator silently got
+                    // ComposedStimulator with its defaults (inactivity-triggered
+                    // motor pulses). No sequence must mean no stimulus.
+                    if (optionType === 'tracking' && key === 'interactor') continue;
 
                     $scope.selected_options[optionType][key] = {
                         name: data[key][0].name,
@@ -63,6 +214,19 @@
                                 endDate: endDate,
                                 formatted: formatted
                             };
+                        } else if (arg.type === 'duration') {
+                            // A fresh object per option: assigning arg.default would
+                            // have every device share one, so typing into a duration
+                            // in one form would change it in the others.
+                            $scope.selected_options[optionType][key].arguments[arg.name] =
+                                angular.extend({days: 0, hours: 0, minutes: 0}, arg.default);
+                        } else if (arg.type === 'datetime') {
+                            // The picker's parser writes a moment, so it has to be
+                            // seeded with one - or with null for "not set". Seeding the
+                            // raw default meant the formatter was handed a string it
+                            // could not read. See below.
+                            $scope.selected_options[optionType][key].arguments[arg.name] =
+                                this.momentOrNull(arg.default);
                         } else {
                             // Standard default value assignment
                             $scope.selected_options[optionType][key].arguments[arg.name] = arg.default;
@@ -81,6 +245,9 @@
             updateUserOptions: function(optionType, name, selectedOptionName, $scope) {
                 var data = $scope.user_options[optionType];
                 if (!data || !data[name]) return;
+
+                // `this` is not the service inside the callback below.
+                var self = this;
 
                 // Use $timeout to ensure proper timing and digest cycle
                 setTimeout(function() {
@@ -104,44 +271,38 @@
                     // Find the selected option
                     for (var i = 0; i < data[name].length; i++) {
                         if (data[name][i].name === targetOptionName) {
-                            // Reset and populate arguments for the selected option
-                            $scope.selected_options[optionType][name].arguments = {};
+                            // Re-seed the argument map *in place*. The tracking and
+                            // recording forms hand this object to the shared
+                            // option-argument partial once, with ng-init, and the
+                            // widgets then write to that reference for as long as they
+                            // are on screen. Assigning a new object here left them
+                            // writing to an orphan while the payload carried these
+                            // freshly seeded defaults - so a 2x8 TargetGridROIBuilder
+                            // grid reached the device as n_rows=1, n_cols=1 and the
+                            // run started on a single full-arena ROI.
+                            if (!$scope.selected_options[optionType][name].arguments) {
+                                $scope.selected_options[optionType][name].arguments = {};
+                            }
+                            var argModel = $scope.selected_options[optionType][name].arguments;
+                            Object.keys(argModel).forEach(function(key) {
+                                delete argModel[key];
+                            });
 
                             var args = data[name][i].arguments || [];
                             for (var j = 0; j < args.length; j++) {
                                 var argument = args[j];
 
                                 if (argument.type === 'datetime') {
-                                    // Handle datetime arguments with moment.js formatting
-                                    if (typeof moment !== 'undefined') {
-                                        // Ensure moment.js locale is configured
-                                        this.ensureMomentLocale();
-
-                                        // Validate the default value before using it
-                                        var defaultValue = argument.default;
-                                        var momentObj = moment(defaultValue);
-
-                                        if (momentObj.isValid()) {
-                                            $scope.selected_options[optionType][name].arguments[argument.name] = [
-                                                momentObj.format('LLLL'),
-                                                defaultValue
-                                            ];
-                                        } else {
-                                            // Use current time if default is invalid
-                                            var fallbackMoment = moment();
-                                            $scope.selected_options[optionType][name].arguments[argument.name] = [
-                                                fallbackMoment.format('LLLL'),
-                                                fallbackMoment.unix()
-                                            ];
-                                            console.warn('Invalid datetime default value for ' + argument.name + ':', defaultValue, 'Using current time instead.');
-                                        }
-                                    } else {
-                                        // Fallback if moment isn't available
-                                        $scope.selected_options[optionType][name].arguments[argument.name] = argument.default;
-                                    }
+                                    // See momentOrNull: the picker round-trips moments.
+                                    argModel[argument.name] = self.momentOrNull(argument.default);
+                                } else if (argument.type === 'duration') {
+                                    // A fresh object per option, so two forms cannot
+                                    // end up sharing one duration.
+                                    argModel[argument.name] =
+                                        angular.extend({days: 0, hours: 0, minutes: 0}, argument.default);
                                 } else {
                                     // Set default for other argument types
-                                    $scope.selected_options[optionType][name].arguments[argument.name] = argument.default;
+                                    argModel[argument.name] = argument.default;
                                 }
                             }
                             break;
@@ -451,6 +612,33 @@
                     }
                 }
                 return true;
+            },
+
+            /**
+             * Check whether an argument opens a new section, so the form can draw a
+             * heading before it. Backends group arguments by declaring a "section"
+             * on each one (see ComposedStimulator._description); arguments without a
+             * section never start one, so stimulators that don't opt in are unaffected.
+             *
+             * Compares against the previous *visible* argument rather than the
+             * previous one, so hiding a whole section via depends_on does not leave
+             * its heading stranded, or suppress the next section's heading.
+             *
+             * @param {Object} arg - The argument definition
+             * @param {number} index - Its index in the full argument list
+             * @param {Array} args - The full argument list for this stimulator
+             * @param {Object} currentArgValues - Current argument values
+             * @returns {boolean} True if a section heading belongs above this argument
+             */
+            isSectionStart: function(arg, index, args, currentArgValues) {
+                if (!arg || !arg.section || !args) return false;
+                if (!this.isArgumentVisible(arg, currentArgValues)) return false;
+
+                for (var i = index - 1; i >= 0; i--) {
+                    if (!this.isArgumentVisible(args[i], currentArgValues)) continue;
+                    return args[i].section !== arg.section;
+                }
+                return true; // nothing visible above it: it opens the first section
             },
 
             /**

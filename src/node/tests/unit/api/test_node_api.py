@@ -8,6 +8,7 @@ configuration management, and system actions.
 import datetime
 import os
 import subprocess
+import threading
 import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
 
@@ -774,20 +775,52 @@ class TestNodeAPI(unittest.TestCase):
         self.assertEqual(result[-1], "Done")
 
     @patch("subprocess.Popen")
-    def test_execute_command_with_errors(self, mock_popen):
-        """Test executing a command with stderr output."""
+    def test_execute_command_merges_stderr_into_stdout(self, mock_popen):
+        """stderr is sent into the stdout pipe, which is the only one read."""
         mock_process = MagicMock()
-        mock_process.stdout = iter(["output line\n"])
-        mock_process.stderr = iter(["error line\n"])
+        mock_process.stdout = iter(["error line\n", "output line\n"])
         mock_process.__enter__ = Mock(return_value=mock_process)
         mock_process.__exit__ = Mock(return_value=False)
         mock_popen.return_value = mock_process
 
         result = list(self.api._execute_command("test_cmd"))
 
-        # Should include both stderr and stdout
-        self.assertIn("error line\n", result)
-        self.assertIn("output line\n", result)
+        self.assertEqual(mock_popen.call_args.kwargs["stderr"], subprocess.STDOUT)
+        self.assertEqual(result, ["error line\n", "output line\n", "Done"])
+
+    def test_execute_command_long_output_does_not_hang(self):
+        """A real command printing far more than a pipe buffer finishes.
+
+        Reading stderr to EOF before stdout used to deadlock here: the command
+        blocked writing stdout and never closed stderr.
+        """
+        self.mock_server.config.content["commands"]["long"] = {
+            "command": "seq 1 50000; echo oops >&2; seq 1 50000"
+        }
+
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.extend(self.api._execute_command("long")),
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=20)
+
+        self.assertFalse(worker.is_alive(), "command output deadlocked")
+        self.assertEqual(result[-1], "Done")
+        self.assertIn("oops\n", result)
+        self.assertEqual(len(result), 100002)
+
+    def test_execute_command_failing_command_reports_its_error(self):
+        """A command that fails still has its error message shown."""
+        self.mock_server.config.content["commands"]["bad"] = {
+            "command": "ls /definitely/not/here"
+        }
+
+        result = list(self.api._execute_command("bad"))
+
+        self.assertTrue(any("/definitely/not/here" in line for line in result))
+        self.assertEqual(result[-1], "Done")
 
     @patch("subprocess.Popen")
     def test_execute_command_exception(self, mock_popen):
